@@ -20,6 +20,7 @@ from datetime import datetime, time
 import re
 import layers
 from paths import untyped, stepify, pathify, get_areaTree, stepify_typed
+from paths import IGNORABLE_SEGMENTS,TYPE_SEGMENT, TYPED_PARENT_LEVELS, FILE_SUFFIXES, GROUP_TO_TYPE
 
 import logging
 
@@ -27,9 +28,8 @@ logger = logging.getLogger(__name__)
 
 _MASTER_ROOT = None
 ROOT = "UNITED_KINGDOM"
+TYPE_GROUPS = {"WARDS", "DIVS", "WALKS", "STREETS"}
 
-TYPE_SEGMENT = {"ward": "WARDS", "division": "DIVS"}
-TYPED_PARENT_LEVELS = {"constituency"}
 
 def generate_map_accordions(specs: list[dict]) -> str:
     """Generates a modular HTML/JS injection string for Folium maps.
@@ -417,25 +417,6 @@ def get_last_node(Celect, geoindex=None, create=None):
     logger.info("%s: no usable node (cid=%r), falling back to MapRoot",
                 Celect.name, Celect.get("cid"))
     return MapRoot
-
-
-def parent_level_for(node_type):
-    """
-    Returns the level index of the node you must be on
-    to list children of `node_type`.
-    """
-    from elections import LEVELS, LEVEL_INDEX
-
-
-    if node_type not in LEVEL_INDEX:
-        raise ValueError(f"Unknown node type: {node_type}")
-
-    child_level = LEVEL_INDEX[node_type]
-
-    if child_level == 0:
-        return None
-
-    return child_level - 1
 
 
 # want to look up the level of a type ,and the types in a level
@@ -1106,12 +1087,12 @@ class TreeNode:
         """Compute directory path dynamically."""
         if self.parent is None:
             return self.value
-        if self.type == "ward":
-            return f"{self.parent.dir}/WARDS/{self.value}"
-        elif self.type == "division":
-            return f"{self.parent.dir}/DIVS/{self.value}"
-        else:
-            return f"{self.parent.dir}/{self.value}"
+        node_type = str(getattr(self, "type", "")).lower()
+        parent_type = str(getattr(self.parent, "type", "")).lower()
+        seg = TYPE_SEGMENT.get(node_type)
+        if seg and parent_type in TYPED_PARENT_LEVELS:
+            return f"{self.parent.dir}/{seg}/{self.value}"
+        return f"{self.parent.dir}/{self.value}"
 
     @property
     def layer_path(self) -> str:
@@ -1123,6 +1104,7 @@ class TreeNode:
         if self.parent is None:
             return self.type
         return f"{self.parent.layer_path}/{self.type}"
+
 
     @property
     def node_path(self):
@@ -1142,7 +1124,7 @@ class TreeNode:
             return None
 
         parts = self.node_path.split("/")
-        type_segments = set(TYPE_SEGMENT.values())     # {"WARDS", "DIVS"}
+        type_segments = set(TYPE_SEGMENT.values())  # {"WARDS", "DIVS", "WALKS", "STREETS"}
 
         # Index of the last part of each level (type segments are folded into the next part)
         level_ends = [
@@ -1154,7 +1136,6 @@ class TreeNode:
 
         end = level_ends[min(target_level, len(level_ends) - 1)]
         return "/".join(parts[: end + 1])
-
 
     @property
     def actual_levels(self) -> dict[int, str]:
@@ -1387,12 +1368,18 @@ class TreeNode:
             parent_val = getattr(self.parent, "value", self.parent) or ""
             name = f"{parent_val}--{self.value}"
             suffix = "-PRINT.html"
+        elif node_type == "house":
+            parent_val = getattr(self.parent, "value", self.parent) or ""
+            grandparent = getattr(self.parent, "parent", None)
+            grandparent_val = getattr(grandparent, "value", grandparent) or ""
+            prefix = f"{grandparent_val}--{parent_val}" if grandparent_val else parent_val
+            name = f"{prefix}--{self.value}" if prefix else str(self.value)
+            suffix = "-MAP.html"
         else:
             name = self.value
             suffix = "-MAP.html"
 
         return str(Path(self.dir or "") / f"{name}{suffix}")
-
 
     def ping_node(self, rlevels, geoindex, dest_path, create=True, accumulate=False):
         from state import LEVEL_ZOOM_MAP
@@ -1455,7 +1442,7 @@ class TreeNode:
         target_path = node.node_path  # Track target path sequence outside loop safely
         next_level = node.level
 
-        TYPE_GROUPS = {"WARDS", "DIVS"}
+
 
         for idx, part in enumerate(down_path):
             current_parts.append(part)
@@ -1715,7 +1702,7 @@ class TreeNode:
             print(f"Surrounding layer: {layer_type} count: {len(nodes_by_type[layer_type])}")
 
 # Control panel whitelist toggles — ADDED 'country' AND 'nation'
-        TEST_LAYERS = {"country", "nation", "county", "constituency", "ward", "walk", "division", "marker","street"}
+        TEST_LAYERS = {"country", "nation", "county", "constituency", "ward", "walk", "division", "marker", "street", "house"}
 
 
         # 🎯 DIRECT STREAM ROUTING LOOP
@@ -1727,15 +1714,14 @@ class TreeNode:
             nodes_to_render = nodes_by_type.get(factory_key, [])
 
                 # 🛡️ AUTO-REHYDRATE GUARD: Ensure Treepolys has valid data for this layer type
-            if factory_key not in ["marker", "street"]:
-                # Check if the requested layer key exists and has valid tabular data
-                if (factory_key not in Treepolys or
-                    Treepolys[factory_key] is None or
-                    Treepolys[factory_key].empty or
-                    'FID' not in Treepolys[factory_key].columns):
-                    # ⚠️ Log warning and ignore missing key gracefully
+            if factory_key not in ["marker"]:
+                if (
+                    factory_key not in Treepolys
+                    or Treepolys[factory_key] is None
+                    or Treepolys[factory_key].empty
+                    or "FID" not in Treepolys[factory_key].columns
+                ):
                     print(f"⚠️ [REHYDRATE SKIP] Layer '{factory_key}' not present in Treepolys for node '{self.node_path}'. Skipping layer processing.")
-                    # Do not attempt to call load_layer; continue execution cleanly
 
             nodes_to_render = nodes_by_type.get(factory_key, [])
             if factory_key != "marker" and not nodes_to_render:
@@ -1768,7 +1754,7 @@ class TreeNode:
 
                 # 🗺️ Polygon Map Layers
                 # 🗺️ Polygon Map Layers
-                case "country" | "nation" | "county" | "constituency" | "division" | "ward":
+                case "country" | "nation" | "county" | "constituency" | "division" | "ward" | "house":
                     print(f"Nodemap layer: {factory_key} count: {len(nodes_to_render)}")
 
                     # Top-level nodes (like 'country') have parent = None; fall back to the target node itself
@@ -1798,14 +1784,9 @@ class TreeNode:
                         static=static,
                         counters=counters
                     )
-#                    layer.add_voronoi(
-#                        rlevels=rlevels,
-#                        nodes_list=nodes_to_render,
-#                        static=static
-#                    )
-#                    _attach_task_campaign_overlays(
-#                        selected, factory_key, nodes_to_render[0].parent, active_tags, baked_dict
-#                    )
+                    _attach_task_campaign_overlays(
+                        selected, factory_key, nodes_to_render[0].parent, active_tags, baked_dict
+                    )
                 # 🥾 Tactical Ground Line Elements & Analytics Fallbacks
                 case "street" :
                     layer.add_linestrings(
@@ -1816,6 +1797,15 @@ class TreeNode:
                         static,
                         counters=counters)
 
+                case "house":
+                    layer.add_nodemaps(
+                        CE,
+                        rlevels=rlevels,
+                        herenode=nodes_to_render[0].parent,
+                        nodes_list=nodes_to_render,
+                        static=static,
+                        counters=counters
+                    )
 
                              # ⚠️ Catch-All Fallback Engine
                 case _:
@@ -1838,7 +1828,7 @@ class TreeNode:
             layer.control = True
 
             # Use safe explicit fallbacks for map initialization layers control panel states
-            if factory_key in ["country", "nation","county","ward", "division", "constituency", "walk", "street"]:
+            if factory_key in ["country", "nation","county","ward", "division", "constituency", "walk", "street", "house"]:
                 layer.show = True
             else:
                 layer.show = False
@@ -2276,18 +2266,16 @@ class TreeNode:
                 print(f"⚠️ Spatial table '{electtype}' is empty. Skipping.")
                 continue
 
-            # TYPE_SEGMENT is the same mapping node_path uses ('ward' -> 'WARDS', ...)
-            seg = TYPE_SEGMENT.get(str(electtype).lower())   # None for untyped layers
-
             # FID -> geoindex path, restricted to this layer's type segment.
             # FIDs are only unique within a layer, so don't pool across layers.
+
+
             fid_to_path = {}
             for path in allowed_child_paths:
-                if seg and f"/{seg}/" not in path:
-                    continue                                  # belongs to the other layer
                 node = geoindex.get(path)
-                if node and node.get("fid") is not None:
-                    fid_to_path[node["fid"]] = path
+                if not node or node.get("level") != electtype or node.get("fid") is None:
+                    continue
+                fid_to_path[node["fid"]] = path
 
             valid_child_fids = set(fid_to_path)
             print(f"🎯 [{electtype}] FIDs expected from geoindex: {len(valid_child_fids)}")
@@ -2330,6 +2318,11 @@ class TreeNode:
                     egg.bbox, egg.latlongroid = egg.get_bounding_box(electtype, limb.geometry)
 
                     egg.defcol = branchcolours[len(all_created_children) % len(branchcolours)]
+                    if electtype == "street":
+                        all_created_children.append(egg)
+                        existing.add(key)
+                        added += 1
+                        continue
                     egg.updateParty()
                     egg.updateCandidates()
                     egg.updateTurnout()

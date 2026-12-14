@@ -7,6 +7,7 @@ import threading
 import state
 from state import normalname
 import paths
+from paths import IGNORABLE_SEGMENTS,TYPE_SEGMENT, TYPED_PARENT_LEVELS, FILE_SUFFIXES, GROUP_TO_TYPE
 from config import ELECTOR_FILE, LOG_FILE
 
 
@@ -30,6 +31,7 @@ _lock = threading.RLock()
 shapecolumn = {
     "elector": "ElectorName",
     "street": "StreetName",
+    "house": "AddressNumber",
     "polling_district": "PD",
     "walk": "WalkName",
     "ward": "Ward",
@@ -77,7 +79,7 @@ def find_node_by_path(basepath: str, debug=False):
     pending_seg = None          # 'WARDS' / 'DIVS' waiting for the node that follows it
 
     for part in parts[1:]:
-        if part.upper() in ("WARDS", "DIVS"):
+        if part.upper() in IGNORABLE_SEGMENTS:
             pending_seg = part.upper()
             continue
 
@@ -352,45 +354,87 @@ class ElectorManager:
                     logger.error(f"❌ Election '{c_election}' NOT FOUND in memory and no elections are loaded.")
                     return pd.DataFrame()
 
-            # 1. Inspect raw_path for context
+            # 1. Inspect raw_path for L4 (ward/division) and L5 (walk/street) context
             raw_path_upper = str(raw_path).upper()
-            path_context = None
-            if "/WARDS/" in raw_path_upper or raw_path_upper.endswith("/WARDS"):
-                path_context = "ward"
-            elif "/DIVS/" in raw_path_upper or raw_path_upper.endswith("/DIVS"):
-                path_context = "division"
+            path_segments = {
+                p.strip().upper()
+                for p in raw_path_upper.split("/")
+                if p.strip()
+            }
+
+            has_wards = "WARDS" in path_segments
+            has_divs = "DIVS" in path_segments
+            has_walks = "WALKS" in path_segments
+            has_streets = "STREETS" in path_segments
+            has_houses = "HOUSES" in path_segments
+            has_units = "UNITS" in path_segments
+
+            l4_type = "division" if has_divs else ("ward" if has_wards else None)
+            l5_type = "street" if has_streets else ("walk" if has_walks else ("house" if has_houses else ("unit" if has_units else None)))
+
+            if l4_type and l5_type:
+                parent_context = f"{'div' if l4_type == 'division' else 'ward'}_{'streets' if l5_type == 'street' else 'walks'}"
+            elif l4_type:
+                parent_context = l4_type
+            elif l5_type:
+                parent_context = l5_type
+            else:
+                parent_context = None
 
             raw_parts = [str(part).strip() for part in paths.stepify_typed(raw_path)]
-            logger.info(f"🔍 elector_for_path: {raw_path} -> {raw_parts} (Context: {path_context})")
+            logger.info(
+                f"🔍 elector_for_path: {raw_path} -> {raw_parts} "
+                f"(Context: {parent_context} | L4={l4_type}, L5={l5_type})"
+            )
 
             mask = pd.Series(True, index=df.index)
             initial_count = len(df)
-            GROUP_TO_SUBLEVEL = {"WARDS", "DIVS", "WALKS", "PDS"}
 
             geo_idx = 0
             for target_val in raw_parts:
-                if target_val.upper() in GROUP_TO_SUBLEVEL:
+                if target_val.upper() in IGNORABLE_SEGMENTS:
                     continue
 
                 if geo_idx not in elevels:
                     break
 
                 level_raw = elevels[geo_idx].lower()
+                current_geo_idx = geo_idx
                 geo_idx += 1
 
-                level_candidates = [l.strip() for l in level_raw.split("/")]
-                if path_context and path_context in level_candidates:
-                    level_candidates.remove(path_context)
-                    level_candidates.insert(0, path_context)
+                level_candidates = [l.strip() for l in level_raw.split("/") if l.strip()]
+
+                # Prioritize context-specific layer names for this depth
+                preferred_types = []
+                if current_geo_idx == 4 and l4_type:
+                    preferred_types.append(l4_type)
+                elif current_geo_idx >= 5 and l5_type:
+                    preferred_types.append(l5_type)
+                else:
+                    if l4_type:
+                        preferred_types.append(l4_type)
+                    if l5_type:
+                        preferred_types.append(l5_type)
+
+                for pref in reversed(preferred_types):
+                    if pref in level_candidates:
+                        level_candidates.remove(pref)
+                        level_candidates.insert(0, pref)
 
                 # Resolve to first matching DataFrame column
-                col_name = next((shapecolumn.get(l) for l in level_candidates if shapecolumn.get(l) in df.columns), None)
+                col_name = next(
+                    (shapecolumn.get(l) for l in level_candidates if shapecolumn.get(l) in df.columns),
+                    None,
+                )
                 if not col_name:
                     continue
 
                 sub_mask = mask & (df[col_name] == target_val)
                 if not sub_mask.any():
-                    logger.warning(f"⚠️ Level '{level_raw}' (col '{col_name}') value '{target_val}' matched 0 electors.")
+                    logger.warning(
+                        f"⚠️ Level '{level_raw}' (ctx='{parent_context}', col '{col_name}') "
+                        f"value '{target_val}' matched 0 electors."
+                    )
                     return pd.DataFrame()
 
                 mask = sub_mask

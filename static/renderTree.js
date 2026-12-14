@@ -1,15 +1,38 @@
 // Configuration constants matching backend behavior
-const IGNORABLE_SEGMENTS = new Set(['', '.', 'undefined', 'null']);
-const FILE_SUFFIXES = ['-MAP.html', '-PRINT.html', '.html', '.htm'];
+const IGNORABLE_SEGMENTS = new Set(['', '.', 'undefined', 'null', 'PDS', 'WALKS', 'STREETS', 'DIVS', 'WARDS']);
+const FILE_SUFFIXES = [
+    '-PRINT.html', '-MAP.html', '-CAL.html', '-WALKS.html',
+    '-STREETS.html', '-ZONES.html', '-PDS.html', '-DIVS.html', '-WARDS.html',
+    '.html', '.htm',
+];
+
+const GROUP_SEGMENTS = new Set(['WARDS', 'DIVS', 'WALKS', 'STREETS']);
+const TYPE_TO_GROUP = {
+    ward: 'WARDS',
+    division: 'DIVS',
+    walk: 'WALKS',
+    street: 'STREETS',
+};
+const GROUP_TO_TYPE = {
+    WARDS: 'ward',
+    DIVS: 'division',
+    WALKS: 'walk',
+    STREETS: 'street',
+};
+
+const TYPED_CHILD_INDEX = 4; // Index 4 (5th step): ward/division under constituency
+const L5_CHILD_INDEX = 5;    // Index 5 (6th step): walk/street under ward/division
+
+const isGroup = p => GROUP_SEGMENTS.has(String(p).toUpperCase());
 
 /**
  * Clean file suffixes, or return null if ignorable/empty.
  */
 function cleanPathPart(part) {
     if (!part) return null;
-    const trimmed = part.trim();
+    const trimmed = String(part).trim();
 
-    if (IGNORABLE_SEGMENTS.has(trimmed)) {
+    if (IGNORABLE_SEGMENTS.has(trimmed) || IGNORABLE_SEGMENTS.has(trimmed.toUpperCase())) {
         return null;
     }
 
@@ -22,12 +45,9 @@ function cleanPathPart(part) {
     return trimmed;
 }
 
-const GROUP_SEGMENTS = new Set(['WARDS', 'DIVS']);
-const isGroup = p => GROUP_SEGMENTS.has(String(p).toUpperCase());
-
 /**
- * Like stepify, but explicit about keeping WARDS/DIVS.
- * Drops empties, any .html/.htm filename and sequential duplicates.
+ * Like stepify, but keeps WARDS/DIVS/WALKS/STREETS.
+ * Drops empties, any .html/.htm/suffix filename and sequential duplicates.
  */
 function stepifyTyped(pathStr) {
     if (!pathStr || typeof pathStr !== 'string') return [];
@@ -35,63 +55,113 @@ function stepifyTyped(pathStr) {
     for (const raw of pathStr.trim().split('/')) {
         const part = raw.trim();
         if (!part || IGNORABLE_SEGMENTS.has(part)) continue;
-        if (/\.html?$/i.test(part)) continue;
+        if (/\.html?$/i.test(part) || FILE_SUFFIXES.some(s => part.endsWith(s))) continue;
         if (out.length === 0 || out[out.length - 1] !== part) out.push(part);
     }
     return out;
 }
 
+/**
+ * Infer target layer type ('street', 'walk', 'division', 'ward') from
+ * path segments such as /STREETS/, /WALKS/, /DIVS/, or /WARDS/.
+ */
+function detectPathType(pathStr) {
+    if (!pathStr || typeof pathStr !== 'string') return null;
+    const upperParts = new Set(
+        pathStr.split('/').map(p => p.trim().toUpperCase()).filter(Boolean)
+    );
+    for (const [seg, layerType] of [
+        ['STREETS', 'street'],
+        ['WALKS', 'walk'],
+        ['DIVS', 'division'],
+        ['WARDS', 'ward'],
+    ]) {
+        if (upperParts.has(seg)) return layerType;
+    }
+    return null;
+}
+
 /** Remove group headers: use for level counting and display, not for lookups. */
 const untypedSteps = parts => parts.filter(p => !isGroup(p));
 
+const ciKey = (obj, key) =>
+    obj && typeof obj === 'object'
+        ? Object.keys(obj).find(k => k.toUpperCase() === String(key).toUpperCase())
+        : undefined;
+
+const normalizeGroup = val => {
+    if (!val) return null;
+    const upper = String(val).toUpperCase();
+    if (GROUP_SEGMENTS.has(upper)) return upper;
+    return TYPE_TO_GROUP[String(val).toLowerCase()] || null;
+};
+
 /**
- * Insert WARDS/DIVS at index 4 by looking at the area tree, not guessing.
- * parts:    untyped steps, e.g. [UNITED_KINGDOM, ENGLAND, SURREY, SURREY_HEATH, BAGSHOT]
- * tree:     the area tree, e.g. { SURREY: { SURREY_HEATH: { WARDS: {...}, DIVS: {...} } } }
- * fallback: group to use when the tree can't decide (null leaves the path untyped)
+ * Insert WARDS/DIVS (index 4) and WALKS/STREETS (index 5) into a step list.
+ * Supports optional `leafType` ('ward' | 'division' | 'walk' | 'street' or group name),
+ * optional `l4Branch` ('ward' | 'division' or group name), and optional area `tree`
+ * to resolve WARDS vs DIVS at index 4 when `l4Branch` isn't passed.
  */
-function pathifyTyped(parts, tree, fallback = null) {
-    if (!Array.isArray(parts) || parts.length === 0) return "";
-    if (parts.some(isGroup)) return parts.join('/');           // already typed
-    if (parts.length <= TYPED_CHILD_INDEX) return parts.join('/');
+function pathifyTyped(parts, { tree = null, leafType = null, l4Branch = null, fallback = null } = {}) {
+    if (!Array.isArray(parts) || parts.length === 0) return '';
 
-    const ci = (obj, key) =>
-        obj && typeof obj === 'object'
-            ? Object.keys(obj).find(k => k.toUpperCase() === String(key).toUpperCase())
-            : undefined;
+    const clean = parts.filter(p => p && !isGroup(p));
+    if (clean.length === 0) return '';
 
-    // The tree may start below the true root: begin at the first part it contains
-    let node = tree, i = 0;
-    while (i < parts.length && node && ci(node, parts[i]) === undefined) i++;
+    const resolvedLeaf = normalizeGroup(leafType);
+    const l4FromPath = parts
+        .map(p => String(p).toUpperCase())
+        .find(p => p === 'DIVS' || p === 'WARDS');
+    let resolvedL4 = normalizeGroup(l4Branch) || l4FromPath || normalizeGroup(fallback);
 
-    // Descend to the constituency (index TYPED_CHILD_INDEX - 1)
-    for (; i < TYPED_CHILD_INDEX && node; i++) {
-        const k = ci(node, parts[i]);
-        node = k === undefined ? null : node[k];
+    // If tree is supplied and L4 isn't already known, look up WARD vs DIVS at TYPED_CHILD_INDEX
+    if (!resolvedL4 && tree && clean.length > TYPED_CHILD_INDEX) {
+        let node = tree;
+        let i = 0;
+        while (i < clean.length && node && ciKey(node, clean[i]) === undefined) i++;
+        for (; i < TYPED_CHILD_INDEX && node; i++) {
+            const k = ciKey(node, clean[i]);
+            node = k === undefined ? null : node[k];
+        }
+        if (node) {
+            const name = clean[TYPED_CHILD_INDEX];
+            const hits = ['WARDS', 'DIVS'].filter(g => {
+                const gk = ciKey(node, g);
+                return gk !== undefined && ciKey(node[gk], name) !== undefined;
+            });
+            if (hits.length > 1) {
+                console.warn(`pathifyTyped: "${name}" is both a ward and a division; using ${hits[0]}`);
+            }
+            if (hits.length) resolvedL4 = hits[0];
+        }
     }
 
-    let seg = fallback;
-    if (node) {
-        const name = parts[TYPED_CHILD_INDEX];
-        const hits = ['WARDS', 'DIVS'].filter(g => {
-            const gk = ci(node, g);
-            return gk !== undefined && ci(node[gk], name) !== undefined;
-        });
-        if (hits.length > 1) console.warn(`pathifyTyped: "${name}" is both a ward and a division; using ${hits[0]}`);
-        if (hits.length) seg = hits[0];
+    const out = [clean[0]];
+    const lastIdx = clean.length - 1;
+
+    for (let idx = 1; idx < clean.length; idx++) {
+        const part = clean[idx];
+        let seg = null;
+
+        if (idx === TYPED_CHILD_INDEX) {
+            seg = resolvedL4 || (idx === lastIdx ? resolvedLeaf : null);
+        } else if (idx === L5_CHILD_INDEX) {
+            seg = idx === lastIdx ? resolvedLeaf : null;
+        } else if (idx === lastIdx && resolvedLeaf) {
+            seg = resolvedLeaf;
+        }
+
+        if (seg) out.push(seg);
+        out.push(part);
     }
 
-    return [
-        ...parts.slice(0, TYPED_CHILD_INDEX),
-        ...(seg ? [seg] : []),
-        ...parts.slice(TYPED_CHILD_INDEX),
-    ].join('/');
+    return out.join('/');
 }
 
 window.stepifyTyped = stepifyTyped;
+window.detectPathType = detectPathType;
 window.untypedSteps = untypedSteps;
 window.pathifyTyped = pathifyTyped;
-
 
 // WARDS / DIVS are grouping segments in the typed area tree: they are shown as
 // headers but have no map of their own, so they never get an "All" map button.

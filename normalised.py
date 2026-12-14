@@ -445,333 +445,286 @@ def safe_group(match):
     return match.group().rstrip() if match else None
 
 
-def NormaliseAddress(RunningVals2, Lookups, ImportFilename, df, progress):
-    import math, requests, json, statistics, re
-    import numpy as np
-    import pandas as pd
-    from state import update_progress
+import json
+import logging
+import math
+import re
+import statistics
 
-    # Convert postcodes to 8 character compressed format used in postcode files
+import numpy as np
+import pandas as pd
+import requests
+
+import state
+from state import update_progress
+
+logger = logging.getLogger(__name__)
+
+_ADDRESS_NUM_RE = re.compile(
+    r"""
+    \b
+    (
+        (?:Flat|Room|Apartment|House)\s*\d+[A-Za-z]{0,2}\s*,\s*\d+[A-Za-z]{0,2}
+        |
+        (?:Flat|Room|Apartment|House)?\s*
+        \d+[A-Za-z]{0,2}
+        (?:\s*[-/]\s*\d+[A-Za-z]{0,2})?
+    )
+    \b
+    """,
+    flags=re.IGNORECASE | re.VERBOSE,
+)
+
+_FOUR_ALPHA_COMMA_RE = re.compile(r"([A-Za-z]{4}),")
+
+_OUTPUT_COLUMNS = [
+    "AddressPrefix",
+    "StreetName",
+    "AddressNumber",
+    "Address_1",
+    "Address_2",
+    "Address_3",
+    "Address_4",
+    "Address_5",
+    "Address_6",
+]
+
+
+def _split_after_4alpha_and_comma(addr):
+    """Splits a string immediately after '4 letters + comma', returning (part1, part2)."""
+    if not isinstance(addr, str):
+        return addr, None
+
+    match = _FOUR_ALPHA_COMMA_RE.search(addr)
+    if not match:
+        return addr, None
+
+    split_index = match.end()
+    part1 = addr[: split_index - 1].strip()
+    part2 = addr[split_index:].strip()
+    return part1, part2
+
+
+def _shift_lines_down_from_2(df, index, row, new_addr2):
+    """Shifts Address2..Address5 down into Address3..Address6 and inserts new_addr2 at Address2."""
+    df.at[index, "Address6"] = df.at[index, "Address5"]
+    df.at[index, "Address5"] = df.at[index, "Address4"]
+    df.at[index, "Address4"] = df.at[index, "Address3"]
+    df.at[index, "Address3"] = row["Address2"]
+    df.at[index, "Address2"] = new_addr2
+
+
+def _set_mapped_lines(df, index, row, lines):
+    """Writes up to six source line values into Address_1..Address_6."""
+    for slot, col_name in enumerate(lines, start=1):
+        if col_name is None:
+            df.loc[index, f"Address_{slot}"] = None
+        elif col_name == "Address6":
+            df.loc[index, f"Address_{slot}"] = row.get("Address6", None)
+        else:
+            df.loc[index, f"Address_{slot}"] = row[col_name]
+
+
+def _is_empty_norm(val):
+    return val is None or val == ""
+
+
+def _parse_address_row(df, index, elector):
+    """Extracts prefix, street, address number, and shifted Address_1..Address_6 for one row."""
+    addr1_str = str(elector["Address1"])
+    addr2_str = str(elector["Address2"])
+    postcode_str = str(elector["Postcode"])
+
+    addno1 = _ADDRESS_NUM_RE.search(addr1_str)
+    addno2 = _ADDRESS_NUM_RE.search(addr2_str)
+    num1 = safe_group(addno1)
+    num2 = safe_group(addno2)
+
+    street = None
+    prefix = state.normalname(elector["Address1"])
+    addno = ""
+
+    if addno1 is None:
+        addr = addr2_str
+        if addno2 is None:
+            addno = ""
+            street = state.normalname(elector.Address2)
+            df.loc[index, "StreetName"] = street
+            _set_mapped_lines(df, index, elector, ["Address3", "Address4", "Address5", "Address6"])
+            prefix = state.normalname(elector["Address1"])
+        else:
+            addno_len = len(addno2.group())
+            addno = str(addno2.group())
+            addno_idx = addr.index(addno)
+            addr = addr2_str.lstrip()
+            street = state.normalname(addr[addno_len + addno_idx :])
+            _set_mapped_lines(df, index, elector, ["Address2", "Address3", "Address4", "Address5"])
+            prefix = state.normalname(elector["Address1"])
+
+            if _is_empty_norm(street):
+                street = str(elector.Address3).lstrip()
+                _set_mapped_lines(df, index, elector, ["Address3", "Address4", "Address5", "Address6"])
+    else:
+        if addno2 is None:
+            match_text1 = addno1.group()
+            start_index1 = addno1.end()
+            street = state.normalname(addr1_str[start_index1:])
+            _set_mapped_lines(df, index, elector, ["Address1", "Address2", "Address3", "Address4"])
+            prefix = ""
+            addno = match_text1
+
+            if _is_empty_norm(street):
+                street = state.normalname(elector.Address2)
+                _set_mapped_lines(
+                    df, index, elector, ["Address2", "Address3", "Address4", "Address5", "Address6"]
+                )
+        else:
+            compact_addr2 = re.sub(r"\s+", "", addr2_str)
+            compact_postcode = re.sub(r"\s+", "", postcode_str)
+
+            if compact_addr2 == compact_postcode:
+                addno = num1
+                addno_len = len(num1)
+                addno_idx = addr1_str.index(addno)
+                prefix = state.normalname(addr1_str[addno_idx + addno_len :])
+                _set_mapped_lines(df, index, elector, ["Address1", "Address2", "Address3", "Address4"])
+            else:
+                start_index1 = addno1.end()
+                prefix = state.normalname(addr1_str[start_index1:])
+                start_index2 = addno2.end()
+                street = state.normalname(addr2_str[start_index2:])
+
+                if _is_empty_norm(street):
+                    street = state.normalname(elector["Address3"])
+                    _set_mapped_lines(df, index, elector, ["Address4", "Address5", "Address6"])
+                else:
+                    _set_mapped_lines(df, index, elector, ["Address3", "Address4", "Address5", "Address6"])
+
+            if num1 and num2:
+                addno = f"{num1}/{num2}"
+            elif num1:
+                addno = num1
+            elif num2:
+                addno = num2
+            else:
+                addno = ""
+
+    prefix = state.normalname(prefix)
+    df.loc[index, "StreetName"] = street
+    df.loc[index, "AddressNumber"] = addno
+
+    current_prefix = df.loc[index, "AddressPrefix"]
+    if pd.isna(current_prefix) or str(current_prefix).strip() in ("", "nan"):
+        df.loc[index, "AddressPrefix"] = prefix
+
+
+def _update_running_means(running_vals, lat, lon):
+    running_vals["Mean_Lat"] = statistics.mean([running_vals["Mean_Lat"], lat])
+    running_vals["Mean_Long"] = statistics.mean([running_vals["Mean_Long"], lon])
+
+
+def _resolve_lat_long(df, index, elector, running_vals):
+    """Populates Lat/Long for a row, querying GetTheData only when Lat is missing."""
+    lat_val = elector["Lat"]
+    if not (isinstance(lat_val, float) and math.isnan(lat_val)):
+        _update_running_means(running_vals, elector.Lat, elector.Long)
+        return
+
+    postcode_str = str(elector.Postcode)
+    if postcode_str == "?":
+        df.loc[index, "Lat"] = running_vals["Last_Lat"]
+        df.loc[index, "Long"] = running_vals["Last_Long"]
+        return
+
+    try:
+        url = "http://api.getthedata.com/postcode/" + postcode_str.replace(" ", "+")
+        response = requests.get(url)
+        logger.debug("Retrieved postcode latlong %s (status=%s)", url, response.status_code)
+
+        if response.status_code == 200:
+            payload = json.loads(response.content)
+            if payload.get("match") is True and "data" in payload:
+                lat = float(payload["data"]["latitude"])
+                lon = float(payload["data"]["longitude"])
+                df.loc[index, "Lat"] = lat
+                df.loc[index, "Long"] = lon
+                running_vals["Last_Lat"] = lat
+                running_vals["Last_Long"] = lon
+                return
+
+        logger.warning("Postcode lookup fallback for %s (status=%s)", postcode_str, response.status_code)
+        df.loc[index, "Lat"] = running_vals["Last_Lat"]
+        df.loc[index, "Long"] = running_vals["Last_Long"]
+        _update_running_means(running_vals, df.loc[index, "Lat"], df.loc[index, "Long"])
+    except Exception as exc:
+        logger.error("Error resolving lat/long for index %s, postcode %s: %s", index, postcode_str, exc)
+        df.loc[index, "Lat"] = running_vals["Last_Lat"]
+        df.loc[index, "Long"] = running_vals["Last_Long"]
+
+
+def NormaliseAddress(RunningVals2, Lookups, ImportFilename, df, progress):
+    # Convert postcodes to 8-character compressed format used in postcode files
     df = DFpostcodetoDF(df)
 
-    Addno1 = ""
-    Addno2 = ""
-    Addno = ""
-    count = 0
-    print("__200RunningVals2 values before ")
-    print("__200RunningVals2 values", RunningVals2)
-    print("__200RunningVals2 values after ")
-
-    for col in ['Address2', 'Address3', 'Address4', 'Address5', 'Address6']:
+    for col in ("Address2", "Address3", "Address4", "Address5", "Address6"):
         if col not in df.columns:
             df[col] = ""
 
-    # STEP 1: Clean up the column
-    df['Postcode'] = df['Postcode'].astype(str).str.strip()
-
-    # STEP 2: Replace blanks, whitespace-only, or 'nan' string values with actual np.nan
-    df['Postcode'].replace(['', 'nan', 'NaN', 'None'], np.nan, inplace=True)
-
-    # STEP 3: Now drop all rows where Postcode is missing
-    df = df.dropna(subset=['Postcode'])
-    electors10 = df
-    electors1 = electors10.merge(Lookups['LatLong'], how='left', on='Postcode' )
-    electors1.to_csv(ImportFilename+"-latlongs.csv")
-    electors2 = electors1.merge(Lookups['Elevation'], how='left', on='Postcode' )
-    print("____Lat Long and Elevation merged")
-    electors2['Lat'] = electors1['Lat'].astype(float)
-    electors2['Long'] = electors1['Long'].astype(float)
-
-    # List of desired columns
-    required_columns = ['AddressPrefix', 'StreetName', 'AddressNumber', 'Address_1', 'Address_2', 'Address_3', 'Address_4', 'Address_5', 'Address_6']
-    # Ensure each column exists in the DataFrame
-    for col in required_columns:
-        if col not in electors2.columns:
-            electors2[col] = np.nan  # or np.nan, or "" depending on your use case
-
-    def split_after_4alpha_and_comma(addr):
-        if not isinstance(addr, str):
-            return addr, None  # Leave unchanged if not a string
-
-        # Match pattern: 4 alphabetic characters followed by a comma
-        match = re.search(r'([A-Za-z]{4}),', addr)
-
-        if match:
-            split_index = match.end()  # Position *after* the comma
-            part1 = addr[:split_index - 1].strip()  # Up to the match (without comma)
-            part2 = addr[split_index:].strip()      # After the comma
-            return part1, part2
-
-        return addr, None  # No change if pattern not found
-
-    # Apply split to your DataFrame
-    for index, row in electors2.iterrows():
-        addr = row['Address1']
-        new_addr1, new_addr2 = split_after_4alpha_and_comma(addr)
-        electors2.at[index, 'Address1'] = new_addr1
-        if new_addr2:
-            print("____Splitting first address line into two lines: ", row['Address1'])
-            electors2.at[index, 'Address6'] = electors2.at[index, 'Address5']
-            electors2.at[index, 'Address5'] = electors2.at[index, 'Address4']
-            electors2.at[index, 'Address4'] = electors2.at[index, 'Address3']
-            electors2.at[index, 'Address3'] = electors2.at[index, 'Address2']
-            electors2.at[index, 'Address2'] = new_addr2
-
-    # Setup fallback running values
-    RunningVals2.setdefault('Last_Lat', 51.240299)   # Fallback Lat
-    RunningVals2.setdefault('Last_Long', -0.562301)  # Fallback Long
-    RunningVals2.setdefault('Mean_Lat', 51.240299)
-    RunningVals2.setdefault('Mean_Lon', 51.240299)
-
-    total_rows = len(electors2)
-    stage_name = "address_norm"
-
-    # Initialise progress for the stage
-    update_progress(
-        progress,
-        stage_name,
-        0.0,
-        f"Normalising addresses in {ImportFilename}"
+    # Clean postcodes and drop rows missing a postcode
+    df["Postcode"] = (
+        df["Postcode"]
+        .astype(str)
+        .str.strip()
+        .replace(["", "nan", "NaN", "None"], np.nan)
     )
+    df = df.dropna(subset=["Postcode"])
 
-    for row_idx, (index, elector) in enumerate(electors2.iterrows()):
+    electors = df.merge(Lookups["LatLong"], how="left", on="Postcode")
+    electors.to_csv(f"{ImportFilename}-latlongs.csv")
+    electors = electors.merge(Lookups["Elevation"], how="left", on="Postcode")
 
-        street = None
-        prefix = ""
-        Addno = ""
+    electors["Lat"] = electors["Lat"].astype(float)
+    electors["Long"] = electors["Long"].astype(float)
 
-        # Update progress using the staged method
-        local_fraction = (row_idx + 1) / total_rows
+    for col in _OUTPUT_COLUMNS:
+        if col not in electors.columns:
+            electors[col] = np.nan
+
+    for index, row in electors.iterrows():
+        new_addr1, new_addr2 = _split_after_4alpha_and_comma(row["Address1"])
+        electors.at[index, "Address1"] = new_addr1
+        if new_addr2:
+            _shift_lines_down_from_2(electors, index, row, new_addr2)
+
+    RunningVals2.setdefault("Last_Lat", 51.240299)
+    RunningVals2.setdefault("Last_Long", -0.562301)
+    RunningVals2.setdefault("Mean_Lat", 51.240299)
+    RunningVals2.setdefault("Mean_Long", 51.240299)
+
+    total_rows = len(electors)
+    stage_name = "address_norm"
+    update_progress(progress, stage_name, 0.0, f"Normalising addresses in {ImportFilename}")
+
+    for row_idx, (index, elector) in enumerate(electors.iterrows()):
         update_progress(
             progress,
             stage_name,
-            local_fraction,
-            f"Normalising addresses ({row_idx + 1}/{total_rows})"
+            (row_idx + 1) / total_rows,
+            f"Normalising addresses ({row_idx + 1}/{total_rows})",
         )
 
-        # Your existing address parsing & extraction logic below, unchanged:
-        xx = str(elector["Address1"])
-        addr = xx.replace('"', '')
+        _parse_address_row(electors, index, elector)
 
-        Addno1 = re.search(
-            r"""
-            \b
-            (                                   # --- Start capturing group
-                (?:Flat|Room|Apartment|House)\s*\d+[A-Za-z]{0,2}\s*,\s*\d+[A-Za-z]{0,2}     # Matches: Flat 1, 423 or Flat 12BC, 123A
-                |
-                (?:Flat|Room|Apartment|House)?\s*                                          # Optional prefix
-                \d+[A-Za-z]{0,2}                                                      # Main number (e.g. 23B, 234BC)
-                (?:\s*[-/]\s*\d+[A-Za-z]{0,2})?                                       # Optional range or slash
-            )
-            \b
-            """,
-            str(elector["Address1"]),
-            flags=re.IGNORECASE | re.VERBOSE
-        )
-
-        Addno2 = re.search(
-            r"""
-            \b
-            (                                   # --- Start capturing group
-                (?:Flat|Room|Apartment|House)\s*\d+[A-Za-z]{0,2}\s*,\s*\d+[A-Za-z]{0,2}     # Matches: Flat 1, 423 or Flat 12BC, 123A
-                |
-                (?:Flat|Room|Apartment|House)?\s*                                          # Optional prefix
-                \d+[A-Za-z]{0,2}                                                      # Main number (e.g. 23B, 234BC)
-                (?:\s*[-/]\s*\d+[A-Za-z]{0,2})?                                       # Optional range or slash
-            )
-            \b
-            """,
-            str(elector["Address2"]),
-            flags=re.IGNORECASE | re.VERBOSE
-        )
-
-        num1 = safe_group(Addno1)
-        num2 = safe_group(Addno2)
-
-
-        prefix = state.normalname(elector["Address1"])
-        print ("xx:", xx, "addr:", addr, "Addno1:", Addno1, "Addno2:", Addno2, "prefix:", prefix, "P1:",str(elector['Address2']),"P2:" ,str(elector['Postcode'])  )
-
-        if Addno1 is None:
-            # No number in Address1 — check Address2
-            addr = str(elector.Address2)
-            if Addno2 is None:
-                Addno = ""
-                street = state.normalname(elector.Address2)
-                electors2.loc[index,'StreetName'] = street
-                electors2.loc[index,'Address_1'] = elector["Address3"]
-                electors2.loc[index,'Address_2'] = elector["Address4"]
-                electors2.loc[index,'Address_3'] = elector["Address5"]
-                electors2.loc[index,'Address_4'] = elector.get('Address6', None)
-                prefix = state.normalname(elector["Address1"])
-                print ("Case00","len00:", 0, "ind10:", 0, "No:", Addno, "Addr:", addr, "str:", street, "addr1:", elector["Address1"], "addr2:", elector["Address2"])
-            else:
-                Addnolen = len(Addno2.group())
-                Addno = str(Addno2.group())
-                Addnoindex = addr.index(Addno)
-                addr = str(elector.Address2).lstrip()
-                street = state.normalname(addr[Addnolen+Addnoindex:])
-                electors2.loc[index,'Address_1'] = elector["Address2"]
-                electors2.loc[index,'Address_2'] = elector["Address3"]
-                electors2.loc[index,'Address_3'] = elector["Address4"]
-                electors2.loc[index,'Address_4'] = elector["Address5"]
-                prefix = state.normalname(elector["Address1"])
-                print ("len01:", Addnolen, "ind10:", Addnoindex, "No:", Addno, "Addr:", addr, "str:", street, "addr1:", elector["Address1"], "addr2:", elector["Address2"])
-                if street == "" or street is None:
-                    street = str(elector.Address3).lstrip()
-                    electors2.loc[index,'Address_1'] = elector["Address3"]
-                    electors2.loc[index,'Address_2'] = elector["Address4"]
-                    electors2.loc[index,'Address_3'] = elector["Address5"]
-                    electors2.loc[index,'Address_4'] = elector.get('Address6', None)
-                    print ("Case010","len010:", Addnolen, "ind10:", Addnoindex, "No:", Addno, "Addr:", addr, "str:", street, "addr1:", elector["Address1"], "addr2:", elector["Address2"])
+        elev = elector["Elevation"]
+        if elev is None or (isinstance(elev, float) and math.isnan(elev)):
+            electors.loc[index, "Elevation"] = 0.0
         else:
-            # Number exists in Address1, check Address2
-            if Addno2 is None:
-                match_text1 = Addno1.group()
-                start_index1 = Addno1.end()
-                original_string1 = str(elector["Address1"])
+            electors.loc[index, "Elevation"] = float(elev)
 
-                street = state.normalname(original_string1[start_index1:])
+        _resolve_lat_long(electors, index, elector, RunningVals2)
 
-                electors2.loc[index,'Address_1'] = elector["Address1"]
-                electors2.loc[index,'Address_2'] = elector["Address2"]
-                electors2.loc[index,'Address_3'] = elector["Address3"]
-                electors2.loc[index,'Address_4'] = elector["Address4"]
-                prefix = ""
-                Addno = match_text1
-                print ("Case10","ind1:", start_index1, "No1:", match_text1, "ind2:", 0, "No2:", "", "Addr1:", original_string1, "Addr2:", "", "prefix:",prefix, "street:", street)
-                if street == "" or street is None:
-                    street = state.normalname(elector.Address2)
-                    electors2.loc[index,'Address_1'] = elector["Address2"]
-                    electors2.loc[index,'Address_2'] = elector["Address3"]
-                    electors2.loc[index,'Address_3'] = elector["Address4"]
-                    electors2.loc[index,'Address_4'] = elector["Address5"]
-                    electors2.loc[index,'Address_5'] = elector.get('Address6', None)
-                    print ("Case100","ind1:", start_index1, "No1:", match_text1, "ind2:", 0, "No2:", "", "Addr1:", original_string1, "Addr2:", "", "prefix:",prefix, "street:", street)
-            else:
-                if re.sub(r"\s+", "", str(elector['Address2'])) == re.sub(r"\s+", "", str(elector['Postcode'])):
-                    num2 = None
-                    Addno = num1
-                    Addnolen = len(num1)
-
-                    addr = str(elector["Address1"])
-                    Addnoindex = addr.index(Addno)
-                    prefix = state.normalname(addr[Addnoindex+Addnolen:])
-                    electors2.loc[index,'Address_1'] = elector["Address1"]
-                    electors2.loc[index,'Address_2'] = elector["Address2"]
-                    electors2.loc[index,'Address_3'] = elector["Address3"]
-                    electors2.loc[index,'Address_4'] = elector["Address4"]
-                    print ("Case110", Addnolen, "ind2:", Addnoindex, "str:", street, "addr:", elector['Address_1'])
-                else:
-                    match_text1 = Addno1.group()
-                    start_index1 = Addno1.end()
-                    original_string1 = str(elector["Address1"])
-                    prefix = state.normalname(original_string1[start_index1:])
-                    match_text2 = Addno2.group()
-                    start_index2 = Addno2.end()
-                    original_string2 = str(elector["Address2"])
-                    street = state.normalname(original_string2[start_index2:])
-                    if street is None or street == "":
-                        street = state.normalname(elector["Address3"])
-                        electors2.loc[index,'Address_1'] = elector["Address_4"]
-                        electors2.loc[index,'Address_2'] = elector["Address_5"]
-                        electors2.loc[index, 'Address_3'] = elector.get('Address6', None)
-                        print ("Case1110","ind1:", start_index1, "No1:", match_text1, "ind2:", start_index2, "No2:", match_text2, "Addr1:", original_string1, "Addr2:", original_string2, "prefix:",prefix, "street:", street)
-                    else:
-                        electors2.loc[index,'Address_1'] = elector["Address_3"]
-                        electors2.loc[index,'Address_2'] = elector["Address_4"]
-                        electors2.loc[index,'Address_3'] = elector["Address_5"]
-                        electors2.loc[index,'Address_4'] = elector.get('Address6', None)
-                        print ("Case1111","ind1:", start_index1, "No1:", match_text1, "ind2:", start_index2, "No2:", match_text2, "Addr1:", original_string1, "Addr2:", original_string2, "prefix:",prefix, "street:", street)
-
-                if num1 and num2:
-                    Addno = f"{num1}/{num2}"
-                elif num1:
-                    Addno = num1
-                elif num2:
-                    Addno = num2
-                else:
-                    Addno = ""
-
-                print ("Case111","combaddno:", Addno,"ind1:", start_index1, "No1:", match_text1, "ind2:", start_index2, "No2:", match_text2, "Addr1:", original_string1, "Addr2:", original_string2, "prefix:",prefix, "street:", street)
-
-        prefix = state.normalname(prefix)
-        electors2.loc[index,'StreetName'] = street
-        electors2.loc[index,'AddressNumber'] = Addno
-        print("__AddressPrefix", electors2.loc[index,'AddressPrefix'])
-        if pd.isna(electors2.loc[index,'AddressPrefix']) or str(electors2.loc[index,'AddressPrefix']).strip() == "" or str(electors2.loc[index,'AddressPrefix']).strip() == "nan":
-            electors2.loc[index,'AddressPrefix'] = prefix
-        print("__200RunningVals2CALL values", RunningVals2)
-
-        if (isinstance(elector['Elevation'], float) and math.isnan(elector['Elevation']) or elector['Elevation'] is None):
-            electors2.loc[index,'Elevation'] = float(0.0)
-        else:
-            electors2.loc[index,'Elevation'] = float(elector['Elevation'])
-
-        try:
-            # Try/except block for the API call
-            if (isinstance(elector['Lat'], float) and math.isnan(elector['Lat'])):
-                if str(elector.Postcode) != "?":
-                    url = "http://api.getthedata.com/postcode/"+str(elector.Postcode).replace(" ","+")
-                    myResponse = requests.get(url)
-                    print("retrieving postcode latlong",url)
-                    print (myResponse.status_code)
-                    print (myResponse.content)
-
-                    # For successful API call, response code will be 200 (OK)
-                    if myResponse.status_code == 200:
-                        latlong = json.loads(myResponse.content)
-                        if latlong.get('match') is True and 'data' in latlong:
-                            electors2.loc[index, "Lat"] = float(latlong['data']['latitude'])
-                            electors2.loc[index, "Long"] = float(latlong['data']['longitude'])
-                            RunningVals2['Last_Lat'] = float(latlong['data']['latitude'])
-                            RunningVals2['Last_Long'] = float(latlong['data']['longitude'])
-                        else:
-                            print("______Postcode Nomatch & GTD Response1:", str(elector.Postcode), myResponse.text)
-                            if 'Last_Lat' not in RunningVals2 or RunningVals2['Last_Lat'] is None:
-                                print(f"⚠️ Last_Lat not available in RunningVals2 at index {index}")
-                            electors2.loc[index, "Lat"] = RunningVals2['Last_Lat']
-                            print("______Postcode Nomatch & GTD Response2:", str(elector.Postcode), myResponse.text)
-                            if 'Last_Long' not in RunningVals2 or RunningVals2['Last_Long'] is None:
-                                print(f"⚠️ Last_Long not available in RunningVals2 at index {index}")
-                            print("______Postcode Nomatch & GTD Response3:", str(elector.Postcode), myResponse.text)
-                            electors2.loc[index, "Long"] = RunningVals2['Last_Long']
-                            if 'Mean_Lat' not in RunningVals2 or RunningVals2['Mean_Lat'] is None:
-                                print(f"⚠️ Mean_Lat not available in RunningVals2 at index {index}")
-                            print("______Postcode Nomatch & GTD Response4:", str(elector.Postcode), myResponse.text)
-                            RunningVals2['Mean_Lat'] = statistics.mean([RunningVals2['Mean_Lat'], electors2.loc[index, "Lat"]])
-                            if 'Mean_Long' not in RunningVals2 or RunningVals2['Mean_Long'] is None:
-                                print(f"⚠️ Mean_Long not available in RunningVals2 at index {index}")
-                            print("______Postcode Nomatch & GTD Response5:", str(elector.Postcode), myResponse.text)
-                            RunningVals2['Mean_Long'] = statistics.mean([RunningVals2['Mean_Long'], electors2.loc[index, "Long"]])
-                            print("______Postcode Nomatch - using lastmatch:", RunningVals2['Last_Lat'], RunningVals2['Last_Long'])
-                    else:
-                        electors2.loc[index,"Lat"] = RunningVals2['Last_Lat']
-                        electors2.loc[index,"Long"] = RunningVals2['Last_Long']
-                        print("______Postcode Error GTD Response:", str(elector.Postcode), myResponse.status_code)
-                else:
-                    electors2.loc[index,"Lat"] = RunningVals2['Last_Lat']
-                    electors2.loc[index,"Long"] = RunningVals2['Last_Long']
-            else:
-                RunningVals2['Mean_Lat'] = statistics.mean([RunningVals2['Mean_Lat'], elector.Lat])
-                RunningVals2['Mean_Long'] = statistics.mean([RunningVals2['Mean_Long'], elector.Long])
-        except Exception as e:
-            print(f"❌ Exception occurred for index {index}, postcode {elector.Postcode}: {e}")
-            electors2.loc[index, "Lat"] = RunningVals2['Last_Lat']
-            electors2.loc[index, "Long"] = RunningVals2['Last_Long']
-
-        count = count + 1
-        # if count > 500: break  # Optional early break for testing
-
-    # Finalise progress for this stage
-    update_progress(
-        progress,
-        stage_name,
-        1.0,
-        "Address normalisation complete"
-    )
-
-    return electors2
+    update_progress(progress, stage_name, 1.0, "Address normalisation complete")
+    return electors
 
 
 def normz(progress, RunningVals1, Lookups, stream, ImportFilename, dfx, autofix, purpose):

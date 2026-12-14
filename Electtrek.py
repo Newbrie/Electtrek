@@ -122,37 +122,15 @@ import layers
 from layers import MAP_LAYERS, ensure_treepolys_with_index
 import nodes
 from nodes import (
-    get_last_node, get_layer_table, get_trek_root, restore_from_persist,
-    persist, parent_level_for, save_nodes, move_item, MapRoot
+     get_last_node, get_layer_table, get_trek_root, restore_from_persist,
+    persist, save_nodes, move_item, MapRoot
 )
 from elections import get_available_elections, get_elections, CurrentElection, ElectionContext
 from elector import electors
-from paths import stepify, stepify_typed
+from paths import stepify, stepify_typed, IGNORABLE_SEGMENTS, TYPE_SEGMENT
 import baked_data
 from baked_data import baked_manager
 
-LEVEL_INDEX = {
-    "country": 0,
-    "nation": 1,
-    "county": 2,
-    "constituency": 3,
-    "ward": 4,
-    "division": 4,
-    "walk": 5,
-    "street": 6,
-    "elector": 7,
-}
-
-LEVELS = {
-    0: "country",
-    1: "nation",
-    2: "county",
-    3: "constituency",
-    4: "ward/division",
-    5: "walk",
-    6: "street",
-    7: "elector",
-}
 
 class ProgramContext:
     def get_options(self):
@@ -163,11 +141,9 @@ class ProgramContext:
             'b5': url_for('kanban'),
             'b6': url_for('telling'),
             'b7': url_for('search'),
-            'b8': url_for('firstpage')
+            'b8': url_for('thru')
         }
         return {
-            "LEVELS": LEVELS,
-            "LEVEL_INDEX": LEVEL_INDEX,
             "MAP_LAYERS": MAP_LAYERS,
             "TABLE_TYPES": state.TABLE_TYPES,
             "DEVURLS": config.DEVURLS, #backend urls used on start up
@@ -498,6 +474,16 @@ def GetHierarchyMapFromPoints(df):
     Builds a hierarchy map by calculating a single representative coordinate per PD
     and intersecting it directly with Ward and Division spatial layers.
     """
+    import os
+    import pandas as pd
+    import geopandas as gpd
+    from state import normalname
+
+    print(
+        f"🔍 [Hierarchy Diag] PID={os.getpid()} | "
+        f"Treepolys id={id(layers.Treepolys)} | "
+        f"keys={list(layers.Treepolys.keys()) if hasattr(layers.Treepolys, 'keys') else 'n/a'}"
+    )
 
     ward_layer = layers.Treepolys.get("ward")
     div_layer = layers.Treepolys.get("division")
@@ -509,11 +495,26 @@ def GetHierarchyMapFromPoints(df):
         print("⚠️ [Hierarchy] Both Ward and Division layers are missing or empty. Cannot resolve hierarchy.")
         return {}
 
-    valid_coords = df[df['Lat'].notna() & df['Long'].notna() & (df['Lat'] != 0) & (df['Long'] != 0)]
+    lat_col = next((c for c in ["Lat", "latitude", "LAT"] if c in df.columns), None)
+    lon_col = next((c for c in ["Long", "longitude", "LONG"] if c in df.columns), None)
+    if not lat_col or not lon_col or "PD" not in df.columns:
+        print(f"⚠️ [Hierarchy] Missing required columns. cols={list(df.columns)}")
+        return {}
+
+    coords_work = df[["PD", lat_col, lon_col]].copy()
+    coords_work["_lat"] = pd.to_numeric(coords_work[lat_col], errors="coerce")
+    coords_work["_lon"] = pd.to_numeric(coords_work[lon_col], errors="coerce")
+
+    valid_coords = coords_work[
+        coords_work["_lat"].notna()
+        & coords_work["_lon"].notna()
+        & (coords_work["_lat"] != 0)
+        & (coords_work["_lon"] != 0)
+    ]
     print("🧩 Computing representative points per Polling District...")
 
     # Calculate the average centroid coordinates per PD group
-    pd_pts = valid_coords.groupby('PD')[['Long', 'Lat']].mean().reset_index()
+    pd_pts = valid_coords.groupby("PD", as_index=False)[["_lon", "_lat"]].mean()
 
     if pd_pts.empty:
         print("❌ [Hierarchy] No valid coordinates available to calculate representatives.")
@@ -521,28 +522,36 @@ def GetHierarchyMapFromPoints(df):
 
     gdf_pts = gpd.GeoDataFrame(
         pd_pts,
-        geometry=gpd.points_from_xy(pd_pts['Long'], pd_pts['Lat']),
-        crs="EPSG:4326"
+        geometry=gpd.points_from_xy(pd_pts["_lon"], pd_pts["_lat"]),
+        crs="EPSG:4326",
     )
+
+    def _to_4326(layer_gdf):
+        g = layer_gdf.copy()
+        if g.crs is None:
+            g = g.set_crs("EPSG:4326")
+        elif str(g.crs) != "EPSG:4326":
+            g = g.to_crs("EPSG:4326")
+        return g
 
     # Spatial Join: Match the representative points to their containing Ward
     pd_to_ward = {}
     if not is_ward_empty:
-        gdf_ward = ward_layer.copy().to_crs("EPSG:4326")[['NAME', 'geometry']].rename(columns={'NAME': 'Ward_Name'})
-        joined_ward = gpd.sjoin(gdf_pts, gdf_ward, how='left', predicate='intersects')
-        joined_ward = joined_ward.drop_duplicates(subset='PD')
-        pd_to_ward = dict(zip(joined_ward['PD'], joined_ward['Ward_Name']))
+        gdf_ward = _to_4326(ward_layer)[["NAME", "geometry"]].rename(columns={"NAME": "Ward_Name"})
+        joined_ward = gpd.sjoin(gdf_pts, gdf_ward, how="left", predicate="intersects")
+        joined_ward = joined_ward[~joined_ward.index.duplicated(keep="first")]
+        pd_to_ward = dict(zip(joined_ward["PD"], joined_ward["Ward_Name"]))
 
     # Spatial Join: Match the representative points to their containing Division
     pd_to_div = {}
     if not is_div_empty:
-        gdf_div = div_layer.copy().to_crs("EPSG:4326")[['NAME', 'geometry']].rename(columns={'NAME': 'Div_Name'})
-        joined_div = gpd.sjoin(gdf_pts, gdf_div, how='left', predicate='intersects')
-        joined_div = joined_div.drop_duplicates(subset='PD')
-        pd_to_div = dict(zip(joined_div['PD'], joined_div['Div_Name']))
+        gdf_div = _to_4326(div_layer)[["NAME", "geometry"]].rename(columns={"NAME": "Div_Name"})
+        joined_div = gpd.sjoin(gdf_pts, gdf_div, how="left", predicate="intersects")
+        joined_div = joined_div[~joined_div.index.duplicated(keep="first")]
+        pd_to_div = dict(zip(joined_div["PD"], joined_div["Div_Name"]))
 
     hierarchy_map = {}
-    for pd_code in pd_pts['PD'].unique():
+    for pd_code in pd_pts["PD"].unique():
         w_name = pd_to_ward.get(pd_code)
         d_name = pd_to_div.get(pd_code)
 
@@ -552,15 +561,14 @@ def GetHierarchyMapFromPoints(df):
 
         hierarchy_map[pd_code] = {
             "Ward": norm_ward,
-            "Division": norm_div
+            "Division": norm_div,
         }
 
     print(f"✅ [Hierarchy] Map compiled with {len(hierarchy_map)} entries using representative points.")
     return hierarchy_map
 
-
 def assign_areas_by_polling_district(electors_df, rlevels, progress=None):
-    from state import update_progress
+    from state import update_progress, normalname
     import pandas as pd
     import numpy as np
 
@@ -572,6 +580,10 @@ def assign_areas_by_polling_district(electors_df, rlevels, progress=None):
     print(f"📊 Incoming DataFrame Shape: {electors_df.shape}")
 
     for col in ['PD', 'Ward', 'Division']:
+        if col not in electors_df.columns:
+            electors_df[col] = None
+
+    for col in ['Country', 'Nation', 'County', 'Constituency']:
         if col not in electors_df.columns:
             electors_df[col] = None
 
@@ -627,6 +639,41 @@ def assign_areas_by_polling_district(electors_df, rlevels, progress=None):
         electors_df['Ward'] = new_wards
         electors_df['Division'] = new_divs
 
+        # 🧭 RESOLVE NATION, COUNTY, CONSTITUENCY FROM WARD VIA lineage_from_path
+        ward_lineage_map = {}
+        ward_gdf = layers.Treepolys.get("ward")
+        if ward_gdf is not None and not ward_gdf.empty and "_parent_path" in ward_gdf.columns:
+            path_cache = {}
+            for _, w_row in ward_gdf.iterrows():
+                w_norm = normalname(w_row.get("NAME", ""))
+                pp = str(w_row.get("_parent_path", "")).strip()
+                if not w_norm or w_norm in ward_lineage_map or not pp or pp.lower() in ("none", "nan"):
+                    continue
+                if pp not in path_cache:
+                    path_cache[pp], _ = lineage_from_path(pp)
+                ward_lineage_map[w_norm] = path_cache[pp]
+
+        print(f"   🧭 Ward lineage lookup built for {len(ward_lineage_map)} wards.")
+
+        for col in ['Country', 'Nation', 'County', 'Constituency']:
+            updated_col = []
+            for cur_val, w_val in zip(electors_df[col], electors_df['Ward']):
+                cur_str = "" if cur_val is None or pd.isna(cur_val) else str(cur_val).strip()
+                if cur_str and cur_str.upper() not in ("NONE", "NAN", "OUTSIDE"):
+                    updated_col.append(cur_val)
+                    continue
+
+                w_str = "" if w_val is None or pd.isna(w_val) else str(w_val).strip()
+                if not w_str or w_str.upper() in ("NONE", "NAN", "OUTSIDE"):
+                    updated_col.append(cur_val)
+                    continue
+
+                anc = ward_lineage_map.get(normalname(w_str), {})
+                resolved_val = anc.get(col)
+                updated_col.append(resolved_val if resolved_val else cur_val)
+
+            electors_df[col] = updated_col
+
     except Exception as e:
         print(f"❌ EXCEPTION inside hierarchy engine: {str(e)}")
         import traceback
@@ -637,9 +684,10 @@ def assign_areas_by_polling_district(electors_df, rlevels, progress=None):
         electors_df[col] = electors_df[col].fillna('OUTSIDE')
 
     print("\n🏁 --- END OF DEBUG SUMMARY ---")
-    for col in ['PD', 'Ward', 'Division']:
-        unique_summary = electors_df[col].value_counts().head(3).to_dict()
-        print(f"📌 Column '{col}' final distribution highlights: {unique_summary}")
+    for col in ['PD', 'Ward', 'Division', 'Nation', 'County', 'Constituency']:
+        if col in electors_df.columns:
+            unique_summary = electors_df[col].value_counts().head(3).to_dict()
+            print(f"📌 Column '{col}' final distribution highlights: {unique_summary}")
     print("--------------------------------------------------\n")
 
     return electors_df
@@ -778,8 +826,6 @@ def _blank_report(df, cols, label):
             s = df[c].astype(str).str.strip()
             out[c] = f"blank={int((s.eq('') | s.eq('nan') | s.eq('None') | s.eq('OUTSIDE')).sum())}/{len(df)}"
     _dbg("%s blank report: %s", label, out)
-
-GROUP_SEGS = {"WARDS", "DIVS"}
 
 HEADER_LEVEL = {"WARDS": "ward", "DIVS": "division"}
 BASE_LEVELS = ["country", "nation", "county", "constituency"]   # positions 0-3
@@ -971,13 +1017,7 @@ def background_normalise(request_form, request_files, session_data, RunningVals,
         update_progress(progress, "spatial_discovery", 0.5, "Uploading data-centric geometries...")
 
         # Scope boundary hydration explicitly to the election territory path
-        lastfilepath, layers.Geo_index = ensure_hydrated(
-            sourcepath=territory_path,
-            here=hull_geometry,
-            resolved_levels=resolved_levels,
-            parent_levels=parent_levels,
-            areaelectors=preflight_df
-        )
+        lastfilepath = ensure_hydrated( CElection, territory_path, force=True)
 
         print(f"📡 PRE-FLIGHT: Hydration completed ({lastfilepath})")
         update_progress(progress, "spatial_discovery", 1.0, "Commencing point-in-polygon vector analysis...", status="complete")
@@ -991,83 +1031,41 @@ def background_normalise(request_form, request_files, session_data, RunningVals,
         # --- Stage 2.5: Vectorized Spatial Join & Hierarchy Assignment ---
         # =========================================================================
         update_progress(progress, "spatial_join", 0.2, "Commencing point-in-polygon vector analysis...")
-        _dbg("STAGE 2.5 start")
 
-        for k, v in layers.Treepolys.items():
-            _dbg("Treepolys level=%r type=%s len=%s", k, type(v).__name__,
-                 len(v) if hasattr(v, "__len__") else "n/a")
-        _dbg("Geo_index size=%d | shapecolumn=%s", len(layers.Geo_index), shapecolumn)
+        ward_col = shapecolumn["ward"]
+        ward_gdf = layers.Treepolys.get("ward")
 
-        # ---- 1. Build boundary records from the dict-form Treepolys ----
+        if ward_gdf is not None and not ward_gdf.empty:
+            g = ward_gdf.to_crs("EPSG:4326") if (ward_gdf.crs is not None and str(ward_gdf.crs) != "EPSG:4326") else ward_gdf
 
-        poly_records = []
-        gdf = layers.Treepolys.get("ward")
+            poly_records = [
+                {"geometry": row.geometry, ward_col: normalname(row["NAME"])}
+                for _, row in g.iterrows()
+                if row.geometry is not None and not row.geometry.is_empty
+            ]
 
-        if gdf is None or gdf.empty:
-            _dbg("level=ward EMPTY in Treepolys")
-        elif "_parent_path" not in gdf.columns:
-            _dbg("level=ward has no _parent_path; columns=%s", list(gdf.columns))
-        else:
-            g = gdf
-            if g.crs is not None and str(g.crs) != "EPSG:4326":
-                g = g.to_crs("EPSG:4326")
+            if poly_records:
+                boundaries_gdf = gpd.GeoDataFrame(poly_records, geometry="geometry", crs="EPSG:4326")
+                lat_col = next((c for c in ["latitude", "Lat", "LAT"] if c in new_df.columns), None)
+                lon_col = next((c for c in ["longitude", "Long", "LONG"] if c in new_df.columns), None)
 
-            # Parse each distinct _parent_path once, not once per row
-            lineage_cache = {}
-            for _, row in g.iterrows():
-                geom = row.geometry
-                if geom is None or geom.is_empty:
-                    continue
-                pp = str(row["_parent_path"])
-                if pp not in lineage_cache:
-                    lineage_cache[pp], _ = lineage_from_path(pp)    # Country..Constituency
-                cols = dict(lineage_cache[pp])
-                cols[shapecolumn["ward"]] = normalname(row["NAME"])  # Ward
-                poly_records.append({"geometry": geom, **cols})
+                if lat_col and lon_col:
+                    valid = new_df[lat_col].notna() & new_df[lon_col].notna()
+                    if valid.any():
+                        points_gdf = gpd.GeoDataFrame(
+                            geometry=gpd.points_from_xy(new_df.loc[valid, lon_col], new_df.loc[valid, lat_col]),
+                            index=new_df.index[valid],
+                            crs="EPSG:4326",
+                        )
+                        joined = gpd.sjoin(points_gdf, boundaries_gdf, how="left", predicate="intersects")
+                        joined = joined[~joined.index.duplicated(keep="first")]
 
-            _dbg("ward records=%d | distinct parent paths=%d | sample=%s",
-                 len(poly_records), len(lineage_cache),
-                 {k: v for k, v in poly_records[-1].items() if k != "geometry"} if poly_records else None)
+                        if ward_col not in new_df.columns:
+                            new_df[ward_col] = None
+                        hit = joined[ward_col].notna()
+                        new_df.loc[joined.index[hit], ward_col] = joined.loc[hit, ward_col].values
 
-        # ---- 2. Spatial join (ward polygons carry Country..Constituency + Ward) ----
-        if not poly_records:
-            _dbg("CRITICAL: poly_records empty (ward layer missing?); join skipped")
-        else:
-            boundaries_gdf = gpd.GeoDataFrame(poly_records, geometry="geometry", crs="EPSG:4326")
-            target_cols = [c for c in boundaries_gdf.columns if c != "geometry"]
-            _dbg("boundaries shape=%s target_cols=%s bounds=%s",
-                 boundaries_gdf.shape, target_cols, boundaries_gdf.total_bounds)
-
-            lat_col = next((c for c in ["latitude", "Lat", "LAT"] if c in new_df.columns), None)
-            lon_col = next((c for c in ["longitude", "Long", "LONG"] if c in new_df.columns), None)
-
-            if not lat_col or not lon_col:
-                _dbg("CRITICAL: no lat/lon columns found")
-            else:
-                valid = new_df[lat_col].notna() & new_df[lon_col].notna()
-                _dbg("valid coordinate rows: %d of %d", int(valid.sum()), len(new_df))
-
-                if valid.any():
-                    points_gdf = gpd.GeoDataFrame(
-                        geometry=gpd.points_from_xy(new_df.loc[valid, lon_col],
-                                                    new_df.loc[valid, lat_col]),
-                        index=new_df.index[valid], crs="EPSG:4326")
-                    _dbg("points bounds=%s", points_gdf.total_bounds)
-
-                    j = gpd.sjoin(points_gdf, boundaries_gdf, how="left", predicate="within")
-                    n_rows = len(j)
-                    j = j[~j.index.duplicated(keep="first")]      # one row per point
-                    _dbg("joined rows=%d points=%d", n_rows, len(points_gdf))
-
-                    for col in target_cols:
-                        if col not in new_df.columns:
-                            new_df[col] = ""
-                        hit = j[col].notna()
-                        new_df.loc[j.index[hit], col] = j.loc[hit, col].values   # real matches only
-                        _dbg("col %-14s matched=%d/%d sample=%s", col, int(hit.sum()),
-                             len(points_gdf), j.loc[hit, col].unique()[:3].tolist())
-
-                    update_progress(progress, "spatial_join", 0.8, "Spatial Join created...")
+        update_progress(progress, "spatial_join", 0.8, "Spatial Join created...")
 
         def apply_tags(target_df, source_frames, tag_code, label):
             if not source_frames or 'ENOP' not in target_df.columns:
@@ -1916,40 +1914,50 @@ def check_enop(enop):
     else:
         return jsonify({'exists': False, 'message': 'ENOP not found in electors.'})
 
+SEARCH_TYPE_COLUMNS = {
+    "street": "StreetName",
+    "walk": "WalkName",
+    "house": "AddressNumber",
+}
+
+
 def area_search(query, df, search_type):
     """
-    Filters for unique street/area or walk/area combinations across updated
-    geographical structures (PD, Ward, Division), optimized for consistent
-    frontend dropdown results.
+    Filters for unique street/area, walk/area, or house/area combinations across
+    updated geographical structures (PD, Ward, Division), optimized for
+    consistent frontend dropdown results.
     """
     if df.empty or not query:
         return []
 
     # 🎯 1. Map the search type to the primary target column
-    col = "StreetName" if search_type == "street" else "WalkName"
-
-    if col not in df.columns:
+    normalized_type = str(search_type).strip().lower()
+    col = SEARCH_TYPE_COLUMNS.get(normalized_type)
+    if not col or col not in df.columns:
         return []
 
     # 🎯 2. Filter rows by the query string (case-insensitive)
-    mask = df[col].astype(str).str.contains(query, case=False, na=False)
+    mask = df[col].astype(str).str.contains(str(query).strip(), case=False, na=False, regex=False)
     matches = df[mask]
 
     if matches.empty:
         return []
 
     # 🎯 3. Anchor geography to search context, falling back only if data is entirely missing
-    # Default priority ordering based on data granularity
-    geo_col = 'Area'
+    geo_col = "Area"
 
-    # Context-driven defaults: Walks belong to PDs; Streets are usually understood by Wards
-    preferred_order = ['PD', 'Ward', 'Division'] if search_type == 'walk' else ['Ward', 'PD', 'Division']
+    # Context-driven defaults: Walks belong to PDs; Streets and Houses are usually understood by Wards
+    preferred_order = (
+        ["PD", "Ward", "Division"]
+        if normalized_type == "walk"
+        else ["Ward", "PD", "Division"]
+    )
 
     for candidate in preferred_order:
         # Hard validation: Ensure column exists AND has at least one valid, non-outside value in our match slice
         if candidate in matches.columns:
-            valid_slice = matches[candidate].dropna().astype(str).str.upper()
-            valid_slice = valid_slice[~valid_slice.isin(['', 'NAN', 'NONE', 'OUTSIDE'])]
+            valid_slice = matches[candidate].dropna().astype(str).str.upper().str.strip()
+            valid_slice = valid_slice[~valid_slice.isin(["", "NAN", "NONE", "OUTSIDE"])]
 
             if not valid_slice.empty:
                 geo_col = candidate
@@ -1964,20 +1972,20 @@ def area_search(query, df, search_type):
         area_val = str(row[geo_col]).strip() if pd.notna(row[geo_col]) else "UNKNOWN"
 
         # Explicitly skip corrupted tokens or unassigned artifacts
-        if name_val.lower() in ['nan', 'none', ''] or name_val.upper() == 'OUTSIDE':
+        if name_val.lower() in ["nan", "none", ""] or name_val.upper() == "OUTSIDE":
             continue
 
-        if area_val.upper() in ['NAN', 'NONE', '']:
+        if area_val.upper() in ["NAN", "NONE", ""]:
             area_val = "UNKNOWN"
 
         results.append({
             "name": name_val,
             "area": area_val,
-            "display_name": f"{name_val} ({area_val})"  # e.g., "HIGH STREET (CENTRAL WARD)"
+            "display_name": f"{name_val} ({area_val})",  # e.g., "HIGH STREET (CENTRAL WARD)"
         })
 
     # Sort alphabetically by display string for smooth UI presentation
-    return sorted(results, key=lambda x: x['display_name'])
+    return sorted(results, key=lambda x: x["display_name"])
 
 @app.route('/update_location_tags', methods=['POST'])
 @login_required
@@ -2230,27 +2238,22 @@ def handle_exception(e):
 @login_required
 def sync_node():
     """
-    Synchronizes active mapfile and currentNodePath from the frontend iframe into the
-    Flask session, returning backend_url and current_election context settings.
+    Synchronizes active mapfile and currentNodePath FROM the frontend iframe TO the
+    backend Flask session, returning backend_url and current_election context settings.
     """
     try:
         data = request.get_json(force=True) or {}
 
-        currentNodePath = data.get("currentNodePath")
-        mapfile = data.get("mapfile")
-
-        # 1. Update session path state if provided
-        if currentNodePath:
-            session['currentNodePath'] = currentNodePath
-        if mapfile:
-            session['mapfile'] = mapfile
+        currentNodePath = data.get("currentNodePath") or session.get("currentNodePath")
+        current_election = data.get("current_election") or session.get("current_election")
+        mapfile = data.get("mapfile") or session.get("mapfile")
 
         # 2. Retrieve active election settings
-        current_election = CurrentElection.get_lastused()
         CElection = CurrentElection.load(current_election)
         rlevels = CElection.resolved_levels
 
         # 3. 🎯 Ping/Register node directly via MapRoot with create=True
+
         try:
             current_node = MapRoot.ping_node(
                 rlevels,
@@ -2265,6 +2268,7 @@ def sync_node():
         except Exception as e:
             logger.error(f"🚨 Exception in sync-node: {e}", exc_info=True)
             return jsonify(success=False, error=str(e)), 500
+
         if mapfile != current_node.mapfile:
             print(f"⚠️ [sync-node] Path resolution adjusted: requested '{mapfile}' -> resolved '{current_node.mapfile}'")
             mapfile = current_node.mapfile
@@ -2505,27 +2509,43 @@ def set_election():
         # Writer: new election, so reset and force a rebuild
         session.pop("accumulated_nodes", None)
         session["accumulate"] = False
-        root = reset_nodes(layers.Treepolys, layers.Geo_index)
+        root = nodes.get_trek_root()
+        old_election = CurrentElection.load(session.get("current_election")) if session.get("current_election") else None
 
-        resolved = ensure_hydrated(CElection, wanted_path, force=True)
-        if stepify_typed(resolved) != stepify_typed(wanted_path):
-            return jsonify(success=False,
-                           error=f"Could not resolve {wanted_path}; got {resolved}"), 500
+        # Only wipe the node tree if the territory or level hierarchy schema changed
+        schema_changed = (
+            not old_election
+            or old_election.resolved_levels != CElection.resolved_levels
+            or old_election.get("territory") != CElection.get("territory")
+        )
+        if schema_changed:
+            root = reset_nodes(layers.Treepolys, layers.Geo_index)
 
-        current_node = root.ping_node(CElection.resolved_levels, layers.Geo_index,
-                                      resolved, create=True, accumulate=False)
+        # Hydrate only missing paths (force=False reuses already-loaded boundaries)
+        resolved = ensure_hydrated(CElection, wanted_path, force=schema_changed)
+
+        # Reuse existing node if already in Geo_index (preserving its original nid/cid!)
+        current_node = root.ping_node(
+            CElection.resolved_levels, layers.Geo_index,
+            resolved, create=True, accumulate=False
+        )
         if not current_node:
             return jsonify(success=False, error="No current node for election"), 500
 
         # Only now commit the pointers, so a failed switch leaves the old election intact
+# Only now commit the pointers, so a failed switch leaves the old election intact
         session["current_election"] = name
         session["current_node_path"] = current_node.node_path
+        session["current_node_id"] = current_node.nid
 
         CElection["previousParty"] = getattr(current_node, "party", "")
         current_node.endpoint_created(CElection, layers.Geo_index,
                                       CElection.resolved_levels, resolved, static=False)
+
         options = resolve_ui_context(ProgramContext(), ElectionContext(CElection), current_node)
         persist(layers.Treepolys, layers.Geo_index)
+        CElection.save()
+         # 👈 Persists the updated WAR1 election file to disk
 
         return jsonify({
             "success": True,
@@ -2922,7 +2942,6 @@ def firstpage():
     CElection = CurrentElection.load(current_election)
     if not CElection:
         return jsonify(success=False, error="Election not found"), 404
-    session["current_election"] = current_election
 
     rlevels, plevels = CElection.resolved_levels, CElection.parent_levels
     breadcrumb = (CElection.get("mapfiles") or [None])[-1] or "UNITED_KINGDOM/UNITED_KINGDOM-MAP.html"
@@ -2956,6 +2975,11 @@ def firstpage():
     if steps and (steps[-1].endswith(".html") or "-MAP" in steps[-1]):
         steps.pop()
 
+    session["current_election"] = CElection.name if hasattr(CElection, "name") else session.get("current_election")
+    session["current_node_path"] = current_node.node_path
+    session["current_node_id"] = current_node.nid
+
+    persist(layers.Treepolys, layers.Geo_index)
     return render_template(
         "Dash0.html",
         table_types=TABLE_TYPES, ELECTIONS=get_available_elections(),
@@ -3068,7 +3092,9 @@ def get_location():
     </html>
     """)
 
-
+@app.route('/favicon.ico')
+def favicon():
+    return send_from_directory(app.static_folder, 'favicon.ico')
 
 @app.route('/logout', methods=['POST', 'GET'])
 @login_required
@@ -3086,6 +3112,62 @@ def logout():
     session.clear()
 
     return redirect(url_for('login'))
+
+
+@app.route('/downMWbut/<path:path>', methods=['GET', 'POST'])
+@login_required
+def downMWbut(path):
+    """
+    Creates the nodes and map of equal-sized walks for the troops,
+    matching the clean session-first, JSON-redirect architecture of downbut.
+    """
+    CElection, _ = request_context()             # Session first, reliable fallback context
+    rlevels = CElection.resolved_levels
+    assert len(rlevels) == 1, f"Expected 1 election, got {len(rlevels)}"
+
+    # 1. Stepify and clean incoming path
+    steps = stepify_typed(path)
+    target_path = "/".join(steps)
+    logger.info("[DOWNMWBUT] Incoming path: '%s' -> Stepified target path: '%s'", path, target_path)
+
+    # 2. Build spatial layers and ensure hydration down to the target path (including walk level)
+    mapfile = ensure_hydrated(CElection, target_path, force=True)
+
+    # 3. Always ping with create=True to populate equal-sized walk children & boundaries
+    current_node = nodes.get_trek_root().ping_node(
+        rlevels, layers.Geo_index, mapfile,
+        create=True, accumulate=session.get("accumulate", False),
+    )
+    if not current_node:
+        return jsonify(success=False, error=f"No node found for {target_path}"), 404
+
+    # 4. Check elector data constraints for leaf-level nodes (Level > 4)
+    if current_node.level > 4:
+        areaelectors = electors.elector_for_path(rlevels, current_node.mapfile)
+        if len(areaelectors) == 0:
+            logger.warning("[DOWNMWBUT] No elector data at %s for election %s", current_node.value, CElection.name)
+            return no_data_response(current_node.value)
+
+    # 5. Finalize endpoint creation, visit state, and session state
+    current_node.endpoint_created(CElection, layers.Geo_index, rlevels,
+                                  current_node.mapfile, static=False)
+    if not current_node.visit_node(CElection):
+        logger.warning("[DOWNMWBUT] Node %s is outside of the election territory", current_node.value)
+
+    session["current_election"] = CElection.name if hasattr(CElection, "name") else session.get("current_election")
+    session["current_node_path"] = current_node.node_path
+    session["current_node_id"] = current_node.nid
+
+    persist(layers.Treepolys, layers.Geo_index)
+
+    # 6. Return JSON response matching downbut/transfer/upbut style for clean client-side iframe redirection
+    return jsonify(
+        success=True,
+        map_url=f"/thru/{current_node.mapfile}",
+        currentNodePath=current_node.node_path,
+        mapfile=current_node.mapfile
+    )
+
 
 
 @app.route('/downbut/<path:path>', methods=['GET', 'POST'])
@@ -3127,7 +3209,7 @@ def downbut(path):
     session["current_node_id"] = current_node.nid
 
     persist(layers.Treepolys, layers.Geo_index)
-
+# for level = walk (5) we need to set static = True and offer down func thru marker
     # 6. Return JSON response matching transfer/upbut style for clean client-side iframe redirection
     return jsonify(
         success=True,
@@ -3274,75 +3356,6 @@ def transfer(path):
                    map_url=f"/thru/{current_node.mapfile}",
                    currentNodePath=current_node.node_path,
                    mapfile=current_node.mapfile)
-
-
-@app.route('/downMWbut/<path:path>', methods=['GET','POST'])
-@login_required
-def downMWbut(path):
-    from layers import ensure_treepolys_with_index
-    from flask import session
-    from elector import electors
-    from layers import ExtendedFeatureGroup
-    from elections import CurrentElection
-    global layeritems
-    global constants
-
-
-# so this is the button which creates the nodes and map of equal sized walks for the troops
-
-    current_election = CurrentElection.get_lastused()
-    CElection = CurrentElection.load(current_election)
-    current_node = get_last_node(CElection,layers.Geo_index,create=False)
-
-    rlevels = CElection.resolved_levels
-    assert len(rlevels) == 1, f"Expected 1 election, got {len(rlevels)}"
-
-    # The clean unpack you like
-    (c_election, elevels), = rlevels.items()
-
-    print (f"_________ROUTE/downMWbut1 CE {current_election}", current_node.value, path)
-
-    previous_node = current_node
-    areaelectors = electors.elector_for_path(rlevels,current_node.mapfile)
-
-    # use ping to populate the next level of nodes with which to repaint the screen with boundaries and markers
-    current_node = previous_node.ping_node(rlevels,layers.Geo_index,path, create=True, accumulate=session.get("accumulate", False))
-
-    print (f"_________ROUTE/downMWbut CE {current_election} from: {previous_node.value} to {current_node.value} mapfile: {current_node.mapfile}")
-    flash ("_________ROUTE/downMWbut ")
-
-    plevels = CElection.parent_levels
-    breadcrumb = current_node.mapfile
-
-    # 3. Index & Boundary sync
-    filepath, layers.Geo_index = ensure_treepolys_with_index(
-        sourcepath=breadcrumb,
-        here=None,
-        resolved_levels=rlevels,
-        parent_levels=plevels,
-        areaelectors=areaelectors
-    )
-    if current_node.level > 4 and len(areaelectors)  == 0:
-        flash("Can't find any elector data for this Area.")
-        print(f"Can't find elector data at {current_node.value} for election {current_election}" )
-        raise Exception ("Can't find any elector data for this Area.")
-    else:
-        base = Path(config.workdirectories['workdir'])  # or wherever files live
-        fullpath = base / current_node.mapfile
-
-        created, totalleaf = current_node.endpoint_created(CElection,layers.Geo_index,rlevels,current_node.mapfile, static=False)
-        if created:
-            if not fullpath.exists():
-                abort(404, f" Route/downMW File not found: {fullpath}")
-            print (f"_________ROUTE/downMW at {current_node.value} display file created:{fullpath}")
-
-        if not current_node.visit_node(CElection):
-            flash("That MW node is outside of the election Territory")
-            print("That MW node is outside of the election Territory:")
-        persist(layers.Treepolys, layers.Geo_index)
-
-        print (f"_________ROUTE/downMW at sendinf file:{fullpath}")
-        return send_file(fullpath, as_attachment=False)
 
 
 
@@ -3835,12 +3848,13 @@ def divreport(path):
 @app.route('/upbut/<path:path>', methods=['GET', 'POST'])
 @login_required
 def upbut(path):
+    from paths import TYPE_GROUPS
     CElection, _ = request_context()
     rlevels = CElection.resolved_levels
 
     # 1. Strip file suffixes and obtain typed steps for current position
     typed_steps = stepify_typed(path)
-    while typed_steps and typed_steps[-1].upper() in ("WARDS", "DIVS"):
+    while typed_steps and typed_steps[-1].upper() in TYPE_GROUPS:
         typed_steps.pop()
     here_path = "/".join(typed_steps)
     logger.info("[UPBUT] Incoming path: '%s' -> Resolved here_path: '%s'", path, here_path)
@@ -3923,20 +3937,122 @@ def register():
         return redirect(url_for('get_location'))
 
 
+
+# Markers that indicate an error page or failed render was saved with HTTP 200
+MAP_200_ERROR_MARKERS = (
+    "Traceback (most recent call last)",
+    "No street data for this walk",
+    "Spatial table",
+    "Error rendering",
+    "Failed to load",
+)
+
+
+def _has_200_map_error(html_file: Path) -> bool:
+    """Return True if a 200 HTML file actually contains a map error or broken map output."""
+    try:
+        content = html_file.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return True
+
+    stripped = content.strip()
+    if not stripped or len(stripped) < 200:
+        return True
+
+    if any(marker in content for marker in MAP_200_ERROR_MARKERS):
+        return True
+
+    # Ensure it looks like a rendered Leaflet/Folium map rather than an error/empty page
+    if "leaflet" not in content.lower() and "folium" not in content.lower():
+        return True
+
+    return False
+
+
+def _parent_map_candidates(failed_rel_path: str, base: Path):
+    """Yield successive parent node *-MAP.html paths (relative to base) for a failed path."""
+    parts = [p for p in Path(failed_rel_path).parts if p and p != "."]
+    if not parts:
+        return
+
+    # If the last segment is a file (e.g. FOO-MAP.html), drop it to get the node/folder path
+    if parts[-1].lower().endswith(".html") or parts[-1].lower().endswith(".htm"):
+        parts = parts[:-1]
+
+    # Step up one level at a time
+    while len(parts) > 1:
+        parts = parts[:-1]
+
+        # Skip structural grouping folders like DIVS / WARDS / WALKS / STREETS / PDS
+        while len(parts) > 1 and parts[-1].upper() in IGNORABLE_SEGMENTS:
+            parts = parts[:-1]
+
+        node_name = parts[-1]
+        candidate_rel = Path(*parts) / f"{node_name}-MAP.html"
+        resolved = (base / candidate_rel).resolve()
+
+        # Stay strictly inside workdir
+        if base not in resolved.parents:
+            break
+
+        yield str(candidate_rel), resolved
+
+
+@app.route('/thru', defaults={'path': None})
+@app.route('/thru/', defaults={'path': None})
 @app.route('/thru/<path:path>')
 @login_required
 def thru(path):
-    base = Path(config.workdirectories['workdir'])  # or wherever files live
-    fullpath = base / path
+    if not path or str(path).strip().lower() in ('none', 'null'):
+        path = session.get('mapfile')
+
+    if not path:
+        abort(404, "Route/Thru: No path provided and session['mapfile'] is empty")
+
+    clean_path = str(path).lstrip('/')
+    base = Path(config.workdirectories['workdir']).resolve()
+    fullpath = (base / clean_path).resolve()
+
+    # Prevent directory traversal outside workdir
+    if base not in fullpath.parents and fullpath != base:
+        abort(403, f"Route/Thru Access denied: {fullpath}")
 
     print("_________ROUTE/thru display file:", fullpath)
 
-    if not fullpath.exists():
-        abort(404, f" Route/Thru File not found: {fullpath}")
-    print ("_________ROUTE/thru display file:",path)
+    seen = {fullpath}
+    needs_retry = (not fullpath.exists()) or (not fullpath.is_file()) or _has_200_map_error(fullpath)
+
+    if needs_retry:
+        if fullpath.exists() and fullpath.is_file():
+            print(f"⚠️ [thru] 200 error detected in '{fullpath}', retrying on parent path...")
+        else:
+            print(f"⚠️ [thru] Missing file '{fullpath}', retrying on parent path...")
+
+        for parent_rel, parent_full in _parent_map_candidates(clean_path, base):
+            if parent_full in seen:
+                continue
+            seen.add(parent_full)
+
+            if not parent_full.exists() or not parent_full.is_file():
+                print(f"   ↳ Parent candidate missing: {parent_full}")
+                continue
+
+            if _has_200_map_error(parent_full):
+                print(f"   ↳ Parent candidate also has 200 error: {parent_full}")
+                continue
+
+            print(f"✅ [thru] Falling back to valid parent map: {parent_full}")
+            fullpath = parent_full
+            clean_path = parent_rel
+            session['mapfile'] = parent_rel
+            needs_retry = False
+            break
+
+    if needs_retry or not fullpath.exists() or not fullpath.is_file():
+        abort(404, f"Route/Thru File not found or all parent fallbacks failed: {fullpath}")
+
+    print("_________ROUTE/thru display file:", clean_path)
     return send_file(fullpath, as_attachment=False)
-
-
 
 @app.route('/upload_data', methods=['POST'])
 @login_required

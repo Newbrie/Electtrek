@@ -2226,8 +2226,8 @@ window.updateTagToggles = function(selector, uiScope = 'walk') {
     );
 
     relevantEvents.forEach(e => {
-        if (e.code) {
-            finalComputedTags[e.code.toUpperCase()] = String(e.value).toLowerCase();
+        if (e.tag_code) {
+            finalComputedTags[e.tag_code.toUpperCase()] = String(e.value).toLowerCase();
         }
     });
 
@@ -3657,6 +3657,7 @@ document.addEventListener("DOMContentLoaded", async () => {
             headers: { 'Content-Type': 'application/json' },
             credentials: 'same-origin', // 🎯 Ensures session cookies are sent from iframe!
             body: JSON.stringify({
+                current_election: window.current_election,
                 currentNodePath: window.currentNodePath || '',
                 mapfile: window.mapfile || ''
             })

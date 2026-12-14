@@ -8,7 +8,7 @@ from folium import GeoJson, Tooltip, Popup
 from shapely.geometry import Point, Polygon, MultiPoint
 from shapely import crosses, contains,covers, union, envelope, intersection
 from shapely.ops import nearest_points, split, unary_union
-from shapely import count_coordinates
+from shapely import count_coordinates, force_2d
 from shapely.geometry import box, LineString
 from shapely.geometry.base import BaseGeometry
 # Fix invalid geometries dynamically using Shapely/GeoPandas
@@ -31,6 +31,7 @@ import colorsys
 import state
 from state import normalname
 from paths import untyped, is_typed_parent,derive_territory, stepify, pathify, typed_split, make_child_path, stepify_typed, extract_path_at_level
+from paths import IGNORABLE_SEGMENTS,TYPE_SEGMENT, TYPED_PARENT_LEVELS, FILE_SUFFIXES, GROUP_TO_TYPE
 from matplotlib.colors import to_hex, to_rgb
 import geopandas as gpd
 # ✅ CORRECT
@@ -41,6 +42,8 @@ from pathlib import Path
 
 from pyogrio import read_dataframe, read_info
 from scipy.spatial import cKDTree
+
+
 
 import osmnx as ox
 
@@ -71,8 +74,6 @@ Geo_index = {}
 ROOT = "UNITED_KINGDOM"
 
 REVISED = "Surrey" # use the Revised Surrey Division_Boundaries
-TYPE_SEGMENT = {"ward": "WARDS", "division": "DIVS"}
-TYPED_PARENT_LEVELS = {"constituency"}
 
 
 # state.py or config.py
@@ -85,27 +86,24 @@ MAP_LAYERS = {
         "key": "country", "mytag": "country", "level": 0, "type": "node",
         "overlay": True, "control": True, "show": False,
         "parent_layer": None,
-        "aggregation_mode": "selected_name",
         "id_field": "FID",
         "src": "World_Countries_(Generalized)_9029012925078512962.geojson",
-        "field": "COUNTRY", "out": "Country_Boundaries.gpkg", "method": "intersect",
+        "field": "COUNTRY", "out": "Country_Boundaries.gpkg", "method": "filter",
         "options": {"color": "#0F172A", "fontColor": "#0F172A", "weight": 3.0, "fillColor": "#CBD5E1", "fillOpacity": 0.08}
     },
     "nation": {
         "key": "nation", "mytag": "nation", "level": 1, "type": "node",
         "overlay": True, "control": True, "show": False,
         "parent_layer": "country",
-        "aggregation_mode": "selected_name",
         "id_field": "FID",
         "src": "Countries_December_2021_UK_BGC_2022_-7786782236458806674.geojson",
-        "field": "CTRY21NM", "out": "Nation_Boundaries.gpkg", "method": "filter",
+        "field": "CTRY21NM", "out": "Nation_Boundaries.gpkg", "method": "intersect",
         "options": {"color": "#1E293B", "fontColor": "#1E293B", "weight": 3.0, "fillColor": "#94A3B8", "fillOpacity": 0.12}
     },
     "county": {
         "key": "county", "mytag": "county", "level": 2, "type": "node",
         "overlay": True, "control": True, "show": False,
         "parent_layer": "nation",
-        "aggregation_mode": "selected_name",
         "id_field": "FID",
         "src": "Counties_and_Unitary_Authorities_December_2024_Boundaries_UK_BGC_-917943173031721243_degrees.geojson",
         "field": "CTYUA24NM", "out": "County_Boundaries.gpkg", "method": "filter",
@@ -115,18 +113,16 @@ MAP_LAYERS = {
         "key": "constituency", "mytag": "constituency", "level": 3, "type": "node",
         "overlay": True, "control": True, "show": False,
         "parent_layer": "county",
-        "aggregation_mode": "selected_name",
         "id_field": "FID",
         "include_all_results": True,
         "src": "Westminster_Parliamentary_Constituencies_July_2024_Boundaries_UK_BFC_5018004800687358456.geojson",
-        "field": "PCON24NM", "out": "Constituency_Boundaries.gpkg", "method": "intersect",
+        "field": "PCON24NM", "out": "Constituency_Boundaries.gpkg", "method": "filter",
         "options": {"color": "#0369A1", "fontColor": "#0369A1", "weight": 2.0, "fillColor": "#E0F2FE", "fillOpacity": 0.25}
     },
     "ward": {
         "key": "ward", "mytag": "ward", "level": 4, "type": "node",
         "overlay": True, "control": True, "show": False,
         "parent_layer": "constituency",
-        "aggregation_mode": "selected_name",
         "id_field": "FID",
         "include_all_results": True,
         "src": "Wards_May_2024_Boundaries_UK_BGC_-4741142946914166064.geojson",
@@ -138,7 +134,6 @@ MAP_LAYERS = {
         "key": "division", "mytag": "division", "level": 4, "type": "node",
         "overlay": True, "control": True, "show": False,
         "parent_layer": "constituency",
-        "aggregation_mode": "selected_name",
         "id_field": "FID",
         "include_all_results": True,
         "src": ["County_Electoral_Division_May_2023_Boundaries_EN_BFC_8030271120597595609.geojson", "Revised_Surrey_Proposed_Divisions.geojson"],
@@ -149,7 +144,6 @@ MAP_LAYERS = {
         "key": "walk", "mytag": "walk", "level": 5, "type": "node",
         "overlay": True, "control": True, "show": False,
         "parent_layer": "ward",
-        "aggregation_mode": "selected_name",
         "src": "walk_geoms.geojson",
         "field": "WalkName",
         "id_field": "FID",
@@ -161,19 +155,32 @@ MAP_LAYERS = {
         "options": {"color": "#0F766E", "fontColor": "#0F766E", "weight": 1.0, "fillColor": "#FBCFE8", "fillOpacity": 0.5, "dashArray": "2,4"}
     },
     "street": {
-        "key": "street", "mytag": "street", "level": 6, "type": "node",
+        "key": "street", "mytag": "street", "level": 5, "type": "node",
         "overlay": True, "control": True, "show": False,
         "parent_layer": "ward",
-        "aggregation_mode": "selected_name",
         "src": "UK-ROADS.gpkg",
         "field": "name1",
-        "out": "Street_Geometries.gpkg",
+        "out": "Street_Boundaries.gpkg",
          "fan_out_to_all_parents": True,
          "include_all_results": True,
-        "method": "linestringArea",
+        "method": "linestring",
         "simplify_tolerance": None,
         "options": {"color": "#0F766E", "fontColor": "#0F766E", "weight": 2.5, "fillColor": "none", "fillOpacity": 0.0}
     },
+    "house": {
+        "key": "house", "mytag": "house", "level": 6, "type": "node",
+        "overlay": True, "control": True, "show": False,
+        "parent_layer": "walk",
+        "src": "uprn_filtered_houses.gpkg",
+        "field": "id",
+        "out": "House_Boundaries.gpkg",
+         "fan_out_to_all_parents": False,
+         "include_all_results": True,
+        "method": "centroidArea",
+        "simplify_tolerance": None,
+        "options": {"color": "#0F766E", "fontColor": "#0F766E", "weight": 2.5, "fillColor": "none", "fillOpacity": 0.0}
+    },
+
     "elector": {"key": "elector", "mytag": "elector", "overlay": True, "control": True, "show": False, "type": "marker"},
     "result": {"key": "result", "mytag": "result", "overlay": True, "control": True, "show": False, "type": "marker"},
     "target": {"key": "target", "mytag": "target", "overlay": True, "control": True, "show": False, "type": "marker"},
@@ -188,7 +195,8 @@ OVERLAP_THRESHOLDS = {
     "ward": 0.25,              # Forgiving enough for Windlesham / Heathlands boundary bleed
     "division": 0.25,          # Similar to wards
     "polling_district": 0.20,  # Lower threshold: small shapes clipping complex edges
-    "street": 0.15,            # Streets can run right along borders; low threshold prevents exclusion
+    "street": 0.15,
+    "house": 0.15,         # Streets can run right along borders; low threshold prevents exclusion
     "walk": 0.15
 }
 DEFAULT_THRESHOLD = 0.50       # Fallback safety blanket
@@ -199,6 +207,34 @@ DEFAULT_THRESHOLD = 0.50       # Fallback safety blanket
 
 
 LAYER_CACHE = {}
+
+
+def _build_uprn_kdtree_from_gdf(gdf):
+    """Build (kdtree, coords_xy, uprn_ids, latlon_lookup) from UPRN GeoDataFrame/DataFrame."""
+    if gdf is None or getattr(gdf, "empty", True):
+        return None, None, None, {}
+
+    required = {"UPRN", "X_COORDINATE", "Y_COORDINATE"}
+    if not required.issubset(gdf.columns):
+        return None, None, None, {}
+
+    valid = gdf.dropna(subset=["X_COORDINATE", "Y_COORDINATE", "UPRN"]).copy()
+    if valid.empty:
+        return None, None, None, {}
+
+    coords = valid[["X_COORDINATE", "Y_COORDINATE"]].to_numpy(dtype=np.float64)
+    uprn_ids = valid["UPRN"].to_numpy()
+    kdtree = cKDTree(coords)
+
+    latlon_by_uprn = {}
+    if {"LATITUDE", "LONGITUDE"}.issubset(valid.columns):
+        for uprn, lat, lon in zip(valid["UPRN"], valid["LATITUDE"], valid["LONGITUDE"]):
+            if np.isfinite(lat) and np.isfinite(lon):
+                latlon_by_uprn[uprn] = [float(lat), float(lon)]
+
+    return kdtree, coords, uprn_ids, latlon_by_uprn
+
+
 
 def compute_font_size(days_to, min_size=10, max_size=28, default_size=14):
     """
@@ -223,6 +259,87 @@ def compute_font_size(days_to, min_size=10, max_size=28, default_size=14):
     computed = max_size - (days / scaling_factor)
 
     return max(min_size, min(max_size, int(round(computed))))
+
+def filter_gdf_by_overlap(children_gdf, parent_geometry, layer_type: str, threshold_dict, default_threshold=0.40):
+    """
+    Pure spatial math function: Takes a child GeoDataFrame and a parent geometry,
+    projects them to EPSG:3857, calculates proportional intersection area,
+    and returns a filtered copy of the children exceeding the configured threshold.
+    """
+
+
+    if children_gdf is None or children_gdf.empty or parent_geometry is None:
+        return gpd.GeoDataFrame(columns=children_gdf.columns) if children_gdf is not None else None
+
+    # 1. Resolve dynamic threshold configuration
+    primary_type = layer_type.split('/')[0].strip()
+    threshold = threshold_dict.get(primary_type, threshold_dict.get(layer_type, default_threshold))
+    print(f"[SPATIAL MATH] Filtering {layer_type} with threshold: {threshold}")
+
+    # 2. Fast Bounding-Box pre-filter to drop completely unrelated features immediately
+    if children_gdf.crs is None:
+        children_gdf = children_gdf.set_crs("EPSG:4326")
+    candidates = children_gdf[children_gdf.geometry.intersects(parent_geometry)].copy()
+
+    if candidates.empty:
+        return candidates
+
+    # 3. Project to Equal-Area/Metric CRS for precise ratio calculations
+    proj_crs = "EPSG:3857"
+    parent_geom_proj = gpd.GeoSeries([parent_geometry], crs="EPSG:4326").to_crs(proj_crs).iloc[0]
+    candidates_proj = candidates.to_crs(proj_crs)
+
+    # 4. Clean up invalid/empty geometries
+    valid_mask = candidates_proj.geometry.notnull() & ~candidates_proj.geometry.is_empty
+    valid_candidates_proj = candidates_proj[valid_mask].copy()
+
+    if valid_candidates_proj.empty:
+        return candidates.iloc[0:0] # Return empty GDF preserving original structure
+
+    # 5. Vectorized Math Operations
+    # In state.py around line 875:
+
+
+# Replace:
+# parent_geom_proj = parent_geom_proj.make_valid()
+
+# With:
+    parent_geom_proj = make_valid(parent_geom_proj)
+
+    valid_candidates_proj = valid_candidates_proj.copy()
+    valid_candidates_proj['geometry'] = valid_candidates_proj.geometry.make_valid()
+
+    # Now run intersection safely
+    overlap_areas = valid_candidates_proj.geometry.intersection(parent_geom_proj).area
+
+    child_areas = valid_candidates_proj.geometry.area.replace(0, 1e-9) # Prevent division-by-zero
+
+    valid_candidates_proj['_overlap_ratio'] = overlap_areas / child_areas
+
+    # 6. Print diagnostics
+    for idx, row in valid_candidates_proj.iterrows():
+        name = row.get("name") or row.get("NAME") or f"Index-{idx}"
+        ov = row['_overlap_ratio']
+        print(f"📐 [{layer_type.upper()}] -> {name}: overlap={ov:.3f} {'✅' if ov >= threshold else '❌'}")
+
+    # 7. Map back to original unprojected indices and return
+    matched_indices = valid_candidates_proj[valid_candidates_proj['_overlap_ratio'] >= threshold].index
+    return candidates.loc[matched_indices].copy()
+
+def _line_overlap_ratio(geom, boundary):
+    if geom is None or geom.is_empty or boundary is None or boundary.is_empty:
+        return 0.0
+    if not geom.intersects(boundary):
+        return 0.0
+    total_len = geom.length
+    if total_len > 0:
+        try:
+            inter_len = geom.intersection(boundary).length
+            return max(0.0, min(1.0, inter_len / total_len))
+        except Exception:
+            return 1.0
+    return 1.0
+
 
 def clear_treepolys(from_level=None):
     if from_level is None:
@@ -361,8 +478,9 @@ def get_layer_gdf(key: str, node_path=None):
         return _empty_gdf()
 
     # --- LEVEL-AWARE REGIONAL SCOPING FOR CACHE ---
+    # In get_layer_gdf:
     scoped_out_name = raw_out
-    if key in ["ward", "division"] and current_constituency:
+    if key in ["ward", "division", "house"] and current_constituency:
         base_out_name, out_ext = os.path.splitext(raw_out)
         scoped_out_name = f"{base_out_name}_{current_constituency}{out_ext}"
 
@@ -805,6 +923,16 @@ def linestringArea(
                 candidate_gdf = line_gdf.iloc[valid_indices]
                 intersects_mask = candidate_gdf.geometry.intersects(working_geom)
                 matched = candidate_gdf[intersects_mask].copy()
+
+                threshold = layer_cfg.get("overlap_threshold", 0.0)
+                for idx, row in matched.iterrows():
+                    feat_name = row.get("NAME") or row.get("name1") or f"FID_{row.get('FID', idx)}"
+                    ov = _line_overlap_ratio(row.geometry, working_geom)
+                    status = "✅" if ov >= threshold else "❌"
+                    print(
+                        f"📐 [{(typekey or 'STREET').upper()}] -> {feat_name}: overlap={ov:.3f} {status}"
+                    )
+
                 logging.info(f"🎯 [linestringArea] Final matched count after precise geometry intersection: {len(matched)}")
             else:
                 logging.warning(f"⚠️ [linestringArea] No valid indices found in sindex intersection for bbox: {bbox}")
@@ -816,6 +944,24 @@ def linestringArea(
     else:
         logging.warning(f"⚠️ [linestringArea] Skipping spatial filter because working_geom is None or line_gdf is empty.")
         matched = line_gdf.copy()
+
+
+    if not matched.empty:
+        matched = matched.copy()
+        matched["geometry"] = force_2d(matched.geometry)   # roads are LINESTRING Z
+
+        nm = matched["NAME"].astype(str).str.strip()
+        nm = nm.where(~nm.isin(["", "None", "nan"]), None)
+        if "name2" in matched.columns:                    # optional: recover unnamed links
+            nm = nm.fillna(matched["name2"])
+        matched["NAME"] = nm
+        matched = matched[matched["NAME"].notna()]
+
+        matched = matched.dissolve(by="NAME", as_index=False, aggfunc="first")
+
+        def _fid(name):
+            return int(hashlib.md5(f"{p_name}|{name}".encode()).hexdigest()[:8], 16) % (2**31)
+        matched["FID"] = matched["NAME"].map(_fid)
 
     nodestep = None
     if name is not None and not matched.empty:
@@ -834,11 +980,6 @@ def linestringArea(
         except Exception as ex:
             logging.warning(f"⚠️ [linestringArea] Could not extract nodestep name from matched data: {ex}")
 
-    try:
-        matched.to_file(destination, driver="GeoJSON")
-        logging.info(f"💾 [linestringArea] Saved {len(matched)} geometries to {destination}")
-    except Exception as ex:
-        logging.error(f"❌ [linestringArea] Failed to save GeoJSON to {destination}: {ex}")
 
     return [nodestep, matched, gdf]
 
@@ -947,7 +1088,84 @@ def intersectingArea(
 
     return selected_child_name, child_polygons_within_parent, gdf
 
+from shapely.geometry import LineString, MultiLineString
 
+
+def CentroidArea(
+    gdf,
+    *,
+    typekey="house",
+    parent_row=None,
+    name=None,
+    roid=None,
+    street_buffer_deg=0.00025,  # ~25-30m at UK latitudes; adjust if needed
+    use_representative_point=True,
+    **kwargs,
+):
+    """Fast vectorized centroid / representative-point spatial filter for house footprints.
+
+    Matches the `intersectingArea` signature so it can be called directly or
+    delegated to from `intersectingArea` when `typekey == "house"`.
+    """
+    if gdf is None or gdf.empty:
+        return (None, _empty_gdf(), _empty_gdf())
+
+    # 1. Extract clip geometry from parent_row
+    clip_geom = None
+    if parent_row is not None:
+        if hasattr(parent_row, "geometry"):
+            clip_geom = parent_row.geometry
+        elif isinstance(parent_row, dict):
+            clip_geom = parent_row.get("geometry")
+
+    if clip_geom is None or getattr(clip_geom, "is_empty", True):
+        return (None, _empty_gdf(), _empty_gdf())
+
+    # If the parent is a street line rather than an area polygon, buffer slightly
+    # so house centroids/representative points alongside the road are captured.
+    target_geom = clip_geom
+    if isinstance(target_geom, (LineString, MultiLineString)) and street_buffer_deg:
+        target_geom = target_geom.buffer(street_buffer_deg)
+
+    # 2. Fast spatial-index candidate lookup using the parent's bounding box
+    cand_idx = list(gdf.sindex.query(target_geom.bounds))
+    if not cand_idx:
+        return (None, _empty_gdf(), _empty_gdf())
+
+    candidates = gdf.iloc[cand_idx]
+
+    # 3. Vectorized point test (representative_point avoids concave-footprint centroids landing outside)
+    pts = (
+        candidates.geometry.representative_point()
+        if use_representative_point
+        else candidates.geometry.centroid
+    )
+    mask = pts.within(target_geom)
+    matched = candidates[mask].copy()
+
+    if matched.empty:
+        return (None, _empty_gdf(), _empty_gdf())
+
+    # Ensure standard columns expected downstream
+    if "TYPEKEY" not in matched.columns:
+        matched["TYPEKEY"] = typekey
+    if "NAME" not in matched.columns:
+        if "FID" in matched.columns:
+            matched["NAME"] = matched["FID"].astype(str)
+        else:
+            matched["NAME"] = matched.index.astype(str)
+
+    # Optional name filter if explicitly requested
+    selected_name = None
+    if name:
+        norm_target = normalname(str(name))
+        name_mask = matched["NAME"].astype(str).map(lambda v: normalname(v) == norm_target)
+        if name_mask.any():
+            matched = matched[name_mask].copy()
+            selected_name = str(matched.iloc[0]["NAME"])
+
+    matched = matched.reset_index(drop=True)
+    return (selected_name, matched, matched)
 
 # UK bounding box in WGS84 degrees, with generous padding. Genuine lon/lat
 # values for anything in this pipeline fall well inside this range;
@@ -1045,14 +1263,14 @@ def load_layer(
     parent_key = layer.get("parent_layer")
     parent_layer = MAP_LAYERS.get(parent_key) if parent_key else None
 
-    method = parent_layer.get("method") if parent_layer else layer.get("method")
+    method = layer.get("method")
 
     gdf = get_layer_gdf(typekey, node_path=node_path)
     if parent_key is None:
         # Root layer: no parent, no clipping, name selection only
         return filterArea(gdf, typekey=typekey, roid=roid, name=select_name, parent_row=None)
     if gdf is None or gdf.empty:
-        return _empty_gdf()
+        return (None, _empty_gdf(), _empty_gdf())
 
     # ------------------------------------------------------------------
     # STAGE 1 & STAGE 2 GEOMETRY RESOLUTION (Directly from parent_row)
@@ -1077,7 +1295,7 @@ def load_layer(
         )
     if parent_key is not None and exact_clip_geom is None:
         logging.error(f"[ANCESTOR CLIP] '{typekey}' has parent '{parent_key}' but no clip geometry; refusing unclipped load")
-        return _empty_gdf()
+        return (None, _empty_gdf(), _empty_gdf())
     # Build Stage 1 broad filter geometry: double the bounding box of the parent
     stage1_clip_geom = exact_clip_geom
     if exact_clip_geom is not None:
@@ -1103,35 +1321,31 @@ def load_layer(
                     stage1_clip_geom = gpd.GeoSeries([stage1_clip_geom], crs=clip_crs).to_crs(gdf.crs).iloc[0]
                 exact_clip_geom = gpd.GeoSeries([exact_clip_geom], crs=clip_crs).to_crs(gdf.crs).iloc[0]
 
-            before = len(gdf)
 
             # STAGE 1: Broad bounding-box-only pre-filter using the doubled parent box
+            before = len(gdf)
             active_stage1_geom = stage1_clip_geom if stage1_clip_geom is not None else exact_clip_geom
-            candidate_idx = list(gdf.sindex.query(active_stage1_geom))  # bbox-only pre-filter
+            candidate_idx = list(gdf.sindex.query(active_stage1_geom))
 
             MAX_EXACT_VERIFY = 2000
-            if candidate_idx and len(candidate_idx) <= MAX_EXACT_VERIFY:
+            if candidate_idx:
                 candidates = gdf.iloc[candidate_idx]
-                # STAGE 2: Exact intersection test against the strict parent geometry
-                exact_mask = candidates.geometry.intersects(exact_clip_geom)
-                gdf = candidates[exact_mask]
-            elif candidate_idx:
-                logging.debug(
-                    f"[ANCESTOR CLIP] '{typekey}': {len(candidate_idx)} candidates exceeds "
-                    f"exact-verify cap ({MAX_EXACT_VERIFY}); using bbox-query result as-is."
-                )
-                gdf = gdf.iloc[candidate_idx]
+                if typekey == "house" or len(candidate_idx) <= MAX_EXACT_VERIFY:
+                    exact_mask = candidates.geometry.intersects(exact_clip_geom)
+                    gdf = candidates[exact_mask]
+                else:
+                    logging.debug(
+                        f"[ANCESTOR CLIP] '{typekey}': {len(candidate_idx)} candidates exceeds "
+                        f"exact-verify cap ({MAX_EXACT_VERIFY}); using bbox-query result as-is."
+                    )
+                    gdf = candidates
             else:
                 gdf = gdf.iloc[0:0]
 
-            logging.debug(
-                f"[ANCESTOR CLIP] '{typekey}': {before} -> {len(gdf)} candidates "
-                f"(Stage 1: doubled parent bbox, Stage 2: strict parent from parent_row)."
-            )
         except Exception as e:
             logging.error(f"[ANCESTOR CLIP] Pre-filter failed for '{typekey}': {e}", exc_info=True)
 
-            return _empty_gdf()
+            return (None, _empty_gdf(), _empty_gdf())
 
     # ------------------------------------------------------------------
     # STAGE 2: Route to specific spatial method
@@ -1143,13 +1357,54 @@ def load_layer(
     if method == "index":
         return indexSpatialArea(gdf, typekey=typekey, parent_row=parent_row, roid=roid)
 
-    if method == "linestringArea":
+    if method == "linestring":
         return linestringArea(gdf, typekey=typekey, parent_row=parent_row, roid=roid, name=select_name)
 
     if method == "filter":
         return filterArea(gdf, typekey=typekey, roid=roid, name=select_name, parent_row=parent_row)
 
+    if method == "centroid":
+        return centroidArea(
+            gdf,
+            typekey=typekey,
+            parent_row=parent_row,
+            name=name,
+            roid=roid,
+            **kwargs,
+        )
     return intersectingArea(gdf, typekey=typekey, parent_row=parent_row, name=select_name, roid=roid)
+
+def _clean_str(val):
+    if val is None:
+        return ""
+    s = str(val).strip()
+    return "" if s.lower() in ("", "none", "nan", "null") else s
+
+
+def _derive_house_name(row, idx):
+    """Canonical unique identifier for node paths and Geo_index keys."""
+    for col in ("id", "FID", "fid", "osmid"):
+        val = _clean_str(row.get(col))
+        if val:
+            return val if val.upper().startswith("HOUSE_") else f"HOUSE_{val}"
+    return f"HOUSE_{idx}"
+
+
+def _derive_house_label(row, idx):
+    """Human-readable label for map tooltips/popups."""
+    for col in ("name", "name_en", "NAME", "addr_full"):
+        val = _clean_str(row.get(col))
+        if val:
+            return val
+
+    housenum = _clean_str(row.get("addr_housenumber"))
+    street = _clean_str(row.get("addr_street"))
+    if housenum and street:
+        return f"{housenum} {street}"
+    if housenum:
+        return housenum
+
+    return _derive_house_name(row, idx)
 
 def _get_known_name_candidates():
     """Extract all potential 'NAME' field strings from global MAP_LAYERS."""
@@ -1167,72 +1422,6 @@ def _get_known_name_candidates():
 
     # Unique list while preserving order
     return list(dict.fromkeys(candidates))
-
-def filter_gdf_by_overlap(children_gdf, parent_geometry, layer_type: str, threshold_dict, default_threshold=0.40):
-    """
-    Pure spatial math function: Takes a child GeoDataFrame and a parent geometry,
-    projects them to EPSG:3857, calculates proportional intersection area,
-    and returns a filtered copy of the children exceeding the configured threshold.
-    """
-
-
-    if children_gdf is None or children_gdf.empty or parent_geometry is None:
-        return gpd.GeoDataFrame(columns=children_gdf.columns) if children_gdf is not None else None
-
-    # 1. Resolve dynamic threshold configuration
-    primary_type = layer_type.split('/')[0].strip()
-    threshold = threshold_dict.get(primary_type, threshold_dict.get(layer_type, default_threshold))
-    print(f"[SPATIAL MATH] Filtering {layer_type} with threshold: {threshold}")
-
-    # 2. Fast Bounding-Box pre-filter to drop completely unrelated features immediately
-    if children_gdf.crs is None:
-        children_gdf = children_gdf.set_crs("EPSG:4326")
-    candidates = children_gdf[children_gdf.geometry.intersects(parent_geometry)].copy()
-
-    if candidates.empty:
-        return candidates
-
-    # 3. Project to Equal-Area/Metric CRS for precise ratio calculations
-    proj_crs = "EPSG:3857"
-    parent_geom_proj = gpd.GeoSeries([parent_geometry], crs="EPSG:4326").to_crs(proj_crs).iloc[0]
-    candidates_proj = candidates.to_crs(proj_crs)
-
-    # 4. Clean up invalid/empty geometries
-    valid_mask = candidates_proj.geometry.notnull() & ~candidates_proj.geometry.is_empty
-    valid_candidates_proj = candidates_proj[valid_mask].copy()
-
-    if valid_candidates_proj.empty:
-        return candidates.iloc[0:0] # Return empty GDF preserving original structure
-
-    # 5. Vectorized Math Operations
-    # In state.py around line 875:
-
-
-# Replace:
-# parent_geom_proj = parent_geom_proj.make_valid()
-
-# With:
-    parent_geom_proj = make_valid(parent_geom_proj)
-
-    valid_candidates_proj = valid_candidates_proj.copy()
-    valid_candidates_proj['geometry'] = valid_candidates_proj.geometry.make_valid()
-
-    # Now run intersection safely
-    overlap_areas = valid_candidates_proj.geometry.intersection(parent_geom_proj).area
-
-    child_areas = valid_candidates_proj.geometry.area.replace(0, 1e-9) # Prevent division-by-zero
-
-    valid_candidates_proj['_overlap_ratio'] = overlap_areas / child_areas
-
-    # 6. Print diagnostics
-    for idx, row in valid_candidates_proj.iterrows():
-        name = row.get("name") or row.get("NAME") or f"Index-{idx}"
-        ov = row['_overlap_ratio']
-        print(f"📐 [{layer_type.upper()}] -> {name}: overlap={ov:.3f} {'✅' if ov >= threshold else '❌'}")
-
-    # 7. Map back to original unprojected indices and return
-    matched_indices = valid_candidates_proj[valid_candidates_proj['_overlap_ratio'] >= threshold].index
-    return candidates.loc[matched_indices].copy()
 
 
 # ==============================================================================
@@ -1290,30 +1479,29 @@ def county_from_node_path(node_path) -> str:
     steps = stepify_typed(node_path) if node_path else []
     return str(steps[2]).strip().upper() if len(steps) > 2 else ""
 
-def walk_geom_path(county: str) -> str:
-    slug = re.sub(r"\W+", "_", str(county)).strip("_").upper()
-    return os.path.join(WALK_GEOM_DIR, f"WALK_{slug}.geojson")
+def walk_geom_path(name: str, lev_type: str = "ward") -> str:
+    slug = re.sub(r"\W+", "_", str(name)).strip("_").upper()
+    suffix = "" if lev_type == "ward" else f"_{lev_type.upper()}"
+    return os.path.join(WALK_GEOM_DIR, f"WALK_{slug}{suffix}.geojson")
 
 
+LEVEL_SEG = {"ward": "WARDS", "division": "DIVS"}
 
-def ensure_walk_geometries(rlevels, constituency_path, constituency_name):
-    """Return the walk file for this constituency, regenerating it if missing or stale."""
+def ensure_walk_geometries(rlevels, constituency_path, constituency_name, lev_type="ward"):
     from state import normalname
     from elector import electors
 
     if not constituency_name:
         return None
 
-    # 🎯 Use path-based elector lookup instead of manual dataframe string filtering
-# Pass the path including /WARDS so elector_for_path handles context cleanly
-    wards_path = f"{constituency_path}/WARDS"
-    constituency_electors = electors.elector_for_path(rlevels, wards_path)
+    typed_path = f"{constituency_path}/{LEVEL_SEG[lev_type]}"
+    constituency_electors = electors.elector_for_path(rlevels, typed_path)
 
     if constituency_electors is None or constituency_electors.empty:
-        logging.warning(f"[WALK] No electors found for path '{constituency_path}'; no walk file built.")
+        logging.warning(f"[WALK] No electors for '{typed_path}'; no {lev_type} walk file built.")
         return None
 
-    path = walk_geom_path(constituency_name)
+    path = walk_geom_path(constituency_name, lev_type)
     meta_path = path + ".meta.json"
     rows = len(constituency_electors)
 
@@ -1326,27 +1514,36 @@ def ensure_walk_geometries(rlevels, constituency_path, constituency_name):
             fresh = False
 
     if fresh:
-        logging.info(f"[WALK] Reusing cached walk file: {path}")
+        logging.info(f"[WALK] Reusing cached {lev_type} walk file: {path}")
         return path
 
-    logging.info(f"[WALK] Generating walk geometries for constituency '{constituency_name}' ({rows} electors) -> {path}")
-    gdf = _generate_walk_geometries(constituency_electors, path)
+    logging.info(f"[WALK] Generating {lev_type} walks for '{constituency_name}' ({rows} electors) -> {path}")
+    gdf = _generate_walk_geometries(constituency_electors, path, lev_type=lev_type)
 
     if gdf is None or gdf.empty:
         return None
 
     with open(meta_path, "w") as f:
         json.dump({"rows": rows}, f)
-
     return path
 
-def _generate_walk_geometries(areaelectors, out_path):
-    """
-    Build and persist walk-level (Level 5) geometries via Voronoi tessellation,
-    grouped hierarchically by Nation, County, Constituency, Ward, Division, PD, and WalkName.
-    """
-    from elector import electors
+# Per-level config: the elector column to group by and the path segment fallback
+LEVEL_CFG = {
+    "ward":     {"col": "Ward",     "seg": "WARDS"},
+    "division": {"col": "Division", "seg": "DIVS"},
+}
+_BLANK = {"", "NONE", "NAN", "OUTSIDE"}
+
+
+def _generate_walk_geometries(areaelectors, out_path, lev_type="ward"):
+    """Build and persist walk geometries clipped to ward or division polygons."""
     logger = logging.getLogger(__name__)
+
+    if lev_type not in LEVEL_CFG:
+        logger.error(f"Unknown lev_type '{lev_type}'; expected one of {list(LEVEL_CFG)}")
+        return
+
+    level_col = LEVEL_CFG[lev_type]["col"]
 
     if areaelectors is None or areaelectors.empty:
         logger.warning("Cannot build walk geoms: areaelectors is missing or empty.")
@@ -1356,19 +1553,20 @@ def _generate_walk_geometries(areaelectors, out_path):
     if null_coords.any():
         logger.warning(f"{null_coords.sum()} electors have missing/NaN coordinates.")
 
-    # -------------------------------------------------------------------------
-    # 1. GROUPING & CENTROID CALCULATION
-    # -------------------------------------------------------------------------
-    group_cols = ["Nation", "County", "Constituency", "Ward", "Division", "PD", "WalkName"]
-
-    # Verify all mandatory columns exist in the dataframe before grouping
-    missing_cols = [col for col in group_cols if col not in areaelectors.columns]
-    if missing_cols:
-        logger.error(f"❌ Missing mandatory grouping columns in areaelectors: {missing_cols}")
+    group_cols = ["Nation", "County", "Constituency", level_col, "PD", "WalkName"]
+    missing = [c for c in group_cols if c not in areaelectors.columns]
+    if missing:
+        logger.error(f"❌ Missing grouping columns in areaelectors: {missing}")
         return
 
-    logger.info(f"📊 Grouping elector data by mandatory columns: {group_cols}")
+    # Electors with no ward/division (e.g. a ward-only constituency has no divisions) are excluded
+    lvl_norm = areaelectors[level_col].astype(str).str.strip().str.upper()
+    areaelectors = areaelectors[~lvl_norm.isin(_BLANK)]
+    if areaelectors.empty:
+        logger.warning(f"No electors have a {level_col}; skipping {lev_type} walk build.")
+        return
 
+    logger.info(f"📊 Grouping elector data by: {group_cols}")
     centroids_df = areaelectors.groupby(group_cols, as_index=False, dropna=False).agg(
         centroid_x=("Long", "mean"),
         centroid_y=("Lat", "mean"),
@@ -1379,293 +1577,201 @@ def _generate_walk_geometries(areaelectors, out_path):
         logger.warning("Centroids DataFrame is empty after grouping; skipping Voronoi build.")
         return
 
-    # -------------------------------------------------------------------------
-    # 2. RUN IMPROVED VORONOI BUILD LOGIC
-    # -------------------------------------------------------------------------
-    walk_gdf = build_walk_geoms_geovoronoi(
-        centroids_df=centroids_df,
-        crs_input="EPSG:4326",
-        crs_proj="EPSG:27700",
-        crs_out="EPSG:4326",
-    )
-
+    walk_gdf = build_voronoi(centroids_df, lev_type=lev_type)
     if walk_gdf.empty:
         logger.warning("Voronoi build returned an empty GeoDataFrame.")
         return
 
-    # -------------------------------------------------------------------------
-    # 3. PERSISTENCE
-    # -------------------------------------------------------------------------
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     tmp_path = out_path + ".tmp"
     walk_gdf.to_file(tmp_path, driver="GeoJSON")
     os.replace(tmp_path, out_path)
-    logger.info(f"Wrote {len(walk_gdf)} walk geoms to '{out_path}'.")
+    logger.info(f"Wrote {len(walk_gdf)} {lev_type} walk geoms to '{out_path}'.")
     return walk_gdf
 
 
-
-def build_walk_geoms_geovoronoi(
+def build_voronoi(
     centroids_df,
+    lev_type="ward",                   # "ward" or "division"
     crs_input="EPSG:4326",
     crs_proj="EPSG:27700",
     crs_out="EPSG:4326",
     root_prefix="UNITED_KINGDOM",
 ):
-    """
-    Builds Voronoi walk geometries partitioned strictly within parent ward boundaries
-    using convex-hull calculation wrappers followed by exact boundary intersection clipping.
-    """
+    """Voronoi walk polygons partitioned within each parent ward or division boundary."""
     logger = logging.getLogger(__name__)
     from state import normalname
 
-    logger.info("🚀 [DEBUG] Starting optimized hierarchical build_walk_geoms_geovoronoi")
+    cfg = LEVEL_CFG[lev_type]
+    level_col = cfg["col"]
+    seg = str(TYPE_SEGMENT.get(lev_type, cfg["seg"])).upper()
 
     empty_gdf = gpd.GeoDataFrame(
         columns=["FID", "NAME", "TYPEKEY", "_parent_path", "geometry"],
-        geometry="geometry",
-        crs=crs_out,
-    )
+        geometry="geometry", crs=crs_out)
 
     if centroids_df is None or centroids_df.empty:
         return empty_gdf
 
     df = centroids_df.dropna(subset=["centroid_x", "centroid_y", "WalkName"]).copy().reset_index(drop=True)
-    if df.empty:
+    if df.empty or level_col not in df.columns:
+        logger.error(f"build_voronoi: no data or missing column '{level_col}'")
         return empty_gdf
 
-    # Coordinate transformation prep (EPSG:4326 -> EPSG:27700)
-    sample_x = df["centroid_x"].iloc[0]
-    sample_y = df["centroid_y"].iloc[0]
-
-    if abs(sample_x) > 180 or abs(sample_y) > 180:
+    # --- coordinates -> projected CRS ---
+    sx, sy = df["centroid_x"].iloc[0], df["centroid_y"].iloc[0]
+    if abs(sx) > 180 or abs(sy) > 180:
         pts_gdf = gpd.GeoDataFrame(
-            df, geometry=gpd.points_from_xy(df["centroid_x"], df["centroid_y"]), crs=crs_proj,
-        )
+            df, geometry=gpd.points_from_xy(df["centroid_x"], df["centroid_y"]), crs=crs_proj)
     else:
-        if sample_x > 30 and sample_y < 10:
-            x_vals, y_vals = df["centroid_y"], df["centroid_x"]
-        else:
-            x_vals, y_vals = df["centroid_x"], df["centroid_y"]
-
+        xs, ys = ((df["centroid_y"], df["centroid_x"]) if (sx > 30 and sy < 10)
+                  else (df["centroid_x"], df["centroid_y"]))
         pts_gdf = gpd.GeoDataFrame(
-            df, geometry=gpd.points_from_xy(x_vals, y_vals), crs=crs_input
-        ).to_crs(crs_proj)
+            df, geometry=gpd.points_from_xy(xs, ys), crs=crs_input).to_crs(crs_proj)
 
     min_x, min_y, max_x, max_y = pts_gdf.total_bounds
-    pad = 1000.0
-    fallback_hull = box(min_x - pad, min_y - pad, max_x + pad, max_y + pad)
+    fallback_hull = box(min_x - 1000.0, min_y - 1000.0, max_x + 1000.0, max_y + 1000.0)
 
-    # Automatically derive Ward from WalkName if no dedicated Ward column exists
-    ward_candidates = ["Ward", "WARD", "ward", "WardName", "ward_name", "Wards"]
-    ward_col = next((col for col in ward_candidates if col in pts_gdf.columns), None)
+    pts_gdf["_lvl_norm"] = pts_gdf[level_col].astype(str).map(normalname)
 
-    if not ward_col and "WalkName" in pts_gdf.columns:
-        pts_gdf["_derived_ward"] = pts_gdf["WalkName"].astype(str).str.split("_").str[0]
-        ward_col = "_derived_ward"
-        logger.info(f"ℹ️ No dedicated Ward column found. Dynamically derived ward names from 'WalkName' using prefix split.")
-    elif not ward_col:
-        ward_col = pts_gdf.columns[0]
-        logger.warning(f"⚠️ Ward column not found. Falling back to column: '{ward_col}'")
+    # --- parent polygons for this level, projected once, with a precomputed full path ---
+    parent_gdf = None
+    tp = globals().get("Treepolys")
+    if isinstance(tp, dict) and lev_type in tp and not tp[lev_type].empty:
+        parent_gdf = tp[lev_type].copy()
+        if {"_parent_path", "NAME"} <= set(parent_gdf.columns):
+            parent_gdf["_name_norm"] = parent_gdf["NAME"].astype(str).map(normalname)
+            parent_gdf["_full_path"] = (
+                parent_gdf["_parent_path"].astype(str).str.rstrip("/")
+                + f"/{seg}/" + parent_gdf["_name_norm"]
+            )
+            parent_gdf = parent_gdf.to_crs(crs_proj)
+        else:
+            parent_gdf = None
 
-    pts_gdf["_ward_norm"] = pts_gdf[ward_col].astype(str).map(normalname)
-    ward_groups = pts_gdf.groupby("_ward_norm")
-    all_processed_features = []
+    root_val = globals().get("ROOT", root_prefix)
+    all_features = []
 
-    for ward_name, group_df in ward_groups:
-        logger.info(f"\n--- Processing Voronoi Group for Ward: {ward_name} | Sub-nodes: {len(group_df)} ---")
+    for lvl_name, group_df in pts_gdf.groupby("_lvl_norm"):
+        if not lvl_name or lvl_name.upper() in _BLANK:
+            continue
 
-        first_row = group_df.iloc[0]
-        nation = str(first_row.get("Nation", "ENGLAND")).strip().upper()
-        county = str(first_row.get("County", "")).strip().upper()
-        constituency = str(first_row.get("Constituency", "")).strip().upper()
+        first = group_df.iloc[0]
+        parts = [root_val]
+        for col in ("Nation", "County", "Constituency"):
+            v = str(first.get(col, "")).strip().upper()
+            if v and v != "NONE":
+                parts.append(v)
+        parts.append(lvl_name)
 
-        root_val = globals().get("ROOT", root_prefix)
-        path_parts = [root_val]
+        # pathify inserts the WARDS / DIVS segment for the leaf
+        parent_path = pathify(parts, leaf_type=lev_type)
 
-        if nation and nation != "NONE":
-            path_parts.append(nation)
-        if county and county != "NONE":
-            path_parts.append(county)
-        if constituency and constituency != "NONE":
-            path_parts.append(constituency)
-
-        # Robustly determine actual ward name
-        actual_ward_name = str(first_row.get(ward_col, ward_name)).strip()
-        norm_ward = normalname(actual_ward_name)
-        if not norm_ward or norm_ward.upper() == "NONE":
-            norm_ward = normalname(str(ward_name))
-
-        path_parts.append(norm_ward)
-
-        # 🎯 UTILISE PATHIFY HERE:
-        # For electors' ward_path - we automatically inserts the correct segment (e.g. /WARDS/) for the leaf ward node
-        ward_parent_path = pathify(path_parts, leaf_type="ward")
-
-        parent_boundary = fallback_hull
-        source_used = "fallback_hull"
-
-
-# treepolys contains the geometry - identified by parent_path and ward_name
-        if "Treepolys" in globals() and isinstance(Treepolys, dict) and "ward" in Treepolys:
-            pfile = Treepolys["ward"]
-            if not pfile.empty:
-                parent_path_col = next((col for col in ["_parent_path", "parent_path"] if col in pfile.columns), None)
-                name_col = next((col for col in ["NAME"] if col in pfile.columns), None)
-
-                matched_ward = pd.DataFrame()
-
-                # Construct treepolys geom ward_path from parent path + NAME and compare to target path
-                if parent_path_col and name_col:
-                    target_ward_path_norm = ward_parent_path #target=elector ward
-                    pfile_ward_paths_norm = (
-                        pfile[parent_path_col].astype(str).str.rstrip("/") + "/WARDS/" +
-                        pfile[name_col].astype(str).apply(normalname)
-                    )
-
-                    # Convert to list to avoid truncation
-                    paths_list = pfile_ward_paths_norm.tolist()
-                    logger.info(f"❌ lookup ward: '{target_ward_path_norm}' within {paths_list}")
-
-                    matched_ward = pfile[pfile_ward_paths_norm == target_ward_path_norm]
-                    if not matched_ward.empty:
-                        source_used = f"Treepolys['ward'] via constructed ward_path match using '{parent_path_col}' and '{name_col}'"
-
-                # Fallback to normalized name matching if constructed path match yields nothing
-                if matched_ward.empty and name_col:
-                    w_norm = normalname(str(actual_ward_name))
-                    temp_norm_series = pfile[name_col].astype(str).apply(normalname)
-                    matched_ward = pfile[temp_norm_series == w_norm]
-                    if not matched_ward.empty:
-                        matched_names = matched_ward[name_col].tolist()
-                        source_used = f"Treepolys['ward'] via fallback name match on '{name_col}' (Matched: {matched_names})"
-
-                if not matched_ward.empty:
-                    parent_boundary = matched_ward.to_crs(crs_proj).union_all()
-                else:
-                    available_samples = pfile[name_col].astype(str).tolist()[:10] if name_col else []
-                    logger.warning(f"❌ Ward lookup miss for '{actual_ward_name}' (Target Path: {ward_parent_path}). Available samples: {available_samples}")
+        parent_boundary, source_used = fallback_hull, "fallback_hull"
+        if parent_gdf is not None:
+            m = parent_gdf[parent_gdf["_full_path"] == parent_path]
+            if m.empty:
+                # fallback by name, but only within the same constituency
+                cons_path = "/".join(parts[:-1])
+                m = parent_gdf[
+                    (parent_gdf["_name_norm"] == lvl_name)
+                    & (parent_gdf["_parent_path"].astype(str).str.rstrip("/") == cons_path)
+                ]
+            if not m.empty:
+                parent_boundary, source_used = m.union_all(), f"Treepolys['{lev_type}']"
+            else:
+                logger.warning(f"❌ {lev_type} lookup miss for '{lvl_name}' (target {parent_path})")
+        logger.info(f"[{lev_type}] {lvl_name}: {len(group_df)} walks, boundary={source_used}")
 
         if not parent_boundary.is_valid:
             parent_boundary = parent_boundary.buffer(0)
-
         calc_hull = parent_boundary.convex_hull
 
-        coords_list = []
-        point_to_row_indices = {}
-
+        # snap centroids into the boundary and index rows by snapped coordinate
+        coords_list, point_to_rows = [], {}
         for idx, row in group_df.iterrows():
-            pt_geom = row.geometry
-            if not parent_boundary.contains(pt_geom):
-                pt_geom = nearest_points(parent_boundary, pt_geom)[0]
-
-            pt_coord = (round(pt_geom.x, 6), round(pt_geom.y, 6))
-            coords_list.append(pt_coord)
-            if pt_coord not in point_to_row_indices:
-                point_to_row_indices[pt_coord] = []
-            point_to_row_indices[pt_coord].append(idx)
+            pt = row.geometry
+            if not parent_boundary.contains(pt):
+                pt = nearest_points(parent_boundary, pt)[0]
+            c = (round(pt.x, 6), round(pt.y, 6))
+            coords_list.append(c)
+            point_to_rows.setdefault(c, []).append(idx)
 
         coords = np.array(coords_list)
         if len(coords) == 0:
             continue
 
-        region_polys = {}
-        region_pts = {}
-
+        region_polys, region_pts = {}, {}
         if len(coords) >= 3:
             try:
                 region_polys, region_pts = voronoi_regions_from_coords(coords, calc_hull)
             except Exception as err:
-                logger.error(f"❌ geovoronoi calculation failed for ward {actual_ward_name}: {err}. Falling back to fallback hull.")
+                logger.error(f"geovoronoi failed for {lvl_name}: {err}; retrying with fallback hull")
                 try:
                     region_polys, region_pts = voronoi_regions_from_coords(coords, fallback_hull)
-                except Exception as inner_err:
-                    logger.error(f"❌ Fallback hull calculation also failed for {actual_ward_name}: {inner_err}")
+                except Exception as inner:
+                    logger.error(f"fallback hull failed for {lvl_name}: {inner}")
                     continue
         elif len(coords) == 1:
-            region_polys = {0: calc_hull}
-            region_pts = {0: [0]}
-        elif len(coords) == 2:
-            pt1, pt2 = coords[0], coords[1]
-            mid_x, mid_y = (pt1[0] + pt2[0]) / 2.0, (pt1[1] + pt2[1]) / 2.0
-            dx, dy = pt2[0] - pt1[0], pt2[1] - pt1[1]
-            scale = 20.0
-            dividing_line = LineString([
-                (mid_x - (-dy) * scale, mid_y - dx * scale),
-                (mid_x + (-dy) * scale, mid_y + dx * scale)
-            ])
-            split_res = split(calc_hull, dividing_line)
-            geoms = list(split_res.geoms) if hasattr(split_res, "geoms") else [split_res]
-            for r_idx, geom in enumerate(geoms):
-                dist0 = geom.centroid.distance(Point(pt1))
-                dist1 = geom.centroid.distance(Point(pt2))
-                region_polys[r_idx] = geom
-                region_pts[r_idx] = [0 if dist0 < dist1 else 1]
-        elif len(coords) == 3:
-            bx_min, by_min, bx_max, by_max = calc_hull.bounds
-            dummy_point = np.array([[bx_max + 10.0, by_max + 10.0]])
-            extended_coords = np.vstack([coords, dummy_point])
-            ext_polys, ext_pts = voronoi_regions_from_coords(extended_coords, calc_hull)
-            r_idx = 0
-            for k, poly in ext_polys.items():
-                assigned_indices = ext_pts[k]
-                if 3 not in assigned_indices and not poly.is_empty:
-                    region_polys[r_idx] = poly
-                    region_pts[r_idx] = assigned_indices
-                    r_idx += 1
+            region_polys, region_pts = {0: calc_hull}, {0: [0]}
+        else:  # exactly 2 points: split the hull on their perpendicular bisector
+            p1, p2 = coords[0], coords[1]
+            mx, my = (p1[0] + p2[0]) / 2.0, (p1[1] + p2[1]) / 2.0
+            dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+            line = LineString([(mx + dy * 20.0, my - dx * 20.0),
+                               (mx - dy * 20.0, my + dx * 20.0)])
+            res = split(calc_hull, line)
+            for r_idx, g in enumerate(list(res.geoms) if hasattr(res, "geoms") else [res]):
+                d0, d1 = g.centroid.distance(Point(p1)), g.centroid.distance(Point(p2))
+                region_polys[r_idx] = g
+                region_pts[r_idx] = [0 if d0 < d1 else 1]
 
+        # clip each region to the parent boundary and attach it to its walk row(s)
         for region_id, poly in region_polys.items():
-            raw_intersection = poly.intersection(parent_boundary)
-            if raw_intersection.is_empty:
+            inter = poly.intersection(parent_boundary)
+            if inter.is_empty:
                 continue
-
-            if raw_intersection.geom_type in ["Polygon", "MultiPolygon"]:
-                actual_shape = raw_intersection
-            elif raw_intersection.geom_type == "GeometryCollection":
-                polys = [g for g in raw_intersection.geoms if g.geom_type in ["Polygon", "MultiPolygon"]]
-                actual_shape = unary_union(polys) if polys else None
+            if inter.geom_type in ("Polygon", "MultiPolygon"):
+                shape_ = inter
+            elif inter.geom_type == "GeometryCollection":
+                polys = [g for g in inter.geoms if g.geom_type in ("Polygon", "MultiPolygon")]
+                shape_ = unary_union(polys) if polys else None
             else:
                 continue
-
-            if actual_shape is None or actual_shape.is_empty or not actual_shape.is_valid:
+            if shape_ is None or shape_.is_empty or not shape_.is_valid:
                 continue
 
             pt_idx = region_pts[region_id]
-            if not pt_idx:
+            if not len(pt_idx):
                 continue
-
-            if isinstance(pt_idx, (list, np.ndarray)):
-                pt_idx = pt_idx[0]
-
-            coord = coords[pt_idx]
-            orig_indices = point_to_row_indices.get(tuple(coord), [])
-
-            for orig_idx in orig_indices:
+            coord = tuple(coords[pt_idx[0]])
+            for orig_idx in point_to_rows.get(coord, []):
                 row_data = group_df.loc[orig_idx].copy()
-                row_data["geometry"] = actual_shape
-                # Explicitly assign the full ward path as the parent path for the walk
-                row_data["_parent_path"] = ward_parent_path
-                all_processed_features.append(row_data)
+                row_data["geometry"] = shape_
+                row_data["_parent_path"] = parent_path
+                all_features.append(row_data)
 
-    if not all_processed_features:
+    if not all_features:
         return empty_gdf
 
-    walk_gdf = gpd.GeoDataFrame(all_processed_features, crs=crs_proj)
+    walk_gdf = gpd.GeoDataFrame(all_features, crs=crs_proj)
     walk_gdf["geometry"] = walk_gdf["geometry"].make_valid()
 
+    # lev_type is in the hash so a ward walk and a division walk with the same WalkName can't collide
     walk_gdf["FID"] = [
-        int(hashlib.sha1(f"{row.get('Ward', '')}|{row['WalkName']}".encode()).hexdigest(), 16) % (2**31 - 1)
+        int(hashlib.sha1(f"{lev_type}|{row[level_col]}|{row['WalkName']}".encode()).hexdigest(), 16) % (2**31 - 1)
         for _, row in walk_gdf.iterrows()
     ]
-
-    walk_gdf["NAME"] = walk_gdf["WalkName"].astype(str).str.replace(r'(?i)walk', '', regex=True).str.strip()
+    walk_gdf["NAME"] = walk_gdf["WalkName"].astype(str).str.replace(r"(?i)walk", "", regex=True).str.strip()
     walk_gdf["TYPEKEY"] = "walk"
 
-    root_val = globals().get("ROOT", root_prefix)
-    if "_parent_path" not in walk_gdf.columns:
-        walk_gdf["_parent_path"] = root_val
-
     return walk_gdf[["FID", "NAME", "TYPEKEY", "_parent_path", "geometry"]].to_crs(crs_out)
+
+
+# Backwards-compatible wrapper so existing ward-only callers keep working
+def build_walk_geoms_geovoronoi(centroids_df, **kw):
+    kw.pop("lev_type", None)
+    return build_voronoi(centroids_df, lev_type="ward", **kw)
 
 # ==============================================================================
 # CORE ENGINE PIPELINE
@@ -1736,6 +1842,16 @@ def _derive_child_name(raw_name, idx):
     return raw_str.upper().replace(" ", "_")
 
 
+def load_streets_for_parent(street_path, parent_geom, elector_street_names=None):
+    # bbox pushed down to the file read, so you don't scan all 3.97M features
+    gdf = gpd.read_file(street_path, bbox=parent_geom.bounds)   # pyogrio engine is faster
+    # lines: use intersects, never an area ratio
+    idx = gdf.sindex.query(parent_geom, predicate="intersects")
+    gdf = gdf.iloc[idx]
+    # optional: keep only streets that actually have electors in this division
+    if elector_street_names:
+        gdf = gdf[gdf["NAME"].map(normalname).isin(elector_street_names)]
+    return gdf
 
 # ------------------------------------------------------------------
 # Main entry point
@@ -1794,7 +1910,8 @@ def ensure_treepolys_with_index(
     # ------------------------------------------------------------------
     # Dynamic level deduction (target level + 1, driven by sourcepath)
     # ------------------------------------------------------------------
-    TYPE_GROUPS = {"WARDS", "DIVS"}      # module level, defined once
+    GROUP_SEGMENTS = set(TYPE_SEGMENT.values())  # {"WARDS", "DIVS", "WALKS", "STREETS"}
+    # module level, defined once
 
     # ... inside ensure_treepolys_with_index:
     dynamic_steps = [ROOT]
@@ -1811,10 +1928,7 @@ def ensure_treepolys_with_index(
 
     if effective_sourcepath and effective_sourcepath != ROOT:
         target_depth = max(0, len(steps) - 1)          # ward = 4, walk = 5, street = 6
-        if target_depth > 3:
-            max_processing_level = min(target_depth + 2, max_available_level)
-        else:
-            max_processing_level = min(target_depth + 1, max_available_level)
+        max_processing_level = min(target_depth + 1, max_available_level)
         target_levels = list(range(0, max_processing_level + 1))
         logging.info(f"Processing levels {target_levels} (target_depth={target_depth}, typed={typed_steps})")
     else:
@@ -1850,38 +1964,69 @@ def ensure_treepolys_with_index(
         sub_layers = [l.strip() for l in compound_layer_type.split("/") if l.strip()]
         logging.info(f"--- Processing Level {level} with sub_layers: {sub_layers} ---")
 
+        sub_layers_set = set(sub_layers)
+        typed_matches = {
+            GROUP_TO_TYPE[seg]
+            for seg in typed_steps
+            if seg in GROUP_TO_TYPE and GROUP_TO_TYPE[seg] in sub_layers_set
+        }
+
         for layer_type in sub_layers:
+            if typed_matches and layer_type not in typed_matches:
+                logging.debug(
+                    f"[SKIP LAYER] Skipping '{layer_type}' at Level {level}; "
+                    f"typed path specifies {sorted(typed_matches)}."
+                )
+                continue
+
+
             active_layer_rows.setdefault(layer_type, [])
             if layer_type.lower() == "walk":
                 constituency_path = extract_path_at_level(effective_sourcepath, 3)
                 constituency_name = constituency_path.split("/")[-1] if constituency_path else ""
+                children = Geo_index.get(constituency_path, {}).get("children", [])
 
-                expected_wards = {
-                    normalname(cp.split("/")[-1])
-                    for cp in Geo_index.get(constituency_path, {}).get("children", [])
-                    if cp.split("/")[-2] == "WARDS"
-                }
+                walk_files = {}   # lev_type -> geojson path
+                for lev_type, seg in (("ward", "WARDS"), ("division", "DIVS")):
+                    expected = {
+                        normalname(cp.split("/")[-1])
+                        for cp in children
+                        if cp.split("/")[-2] == seg
+                    }
+                    if not expected:
+                        logging.debug(f"[WALK] '{constituency_name}' has no {lev_type} children; skipping {lev_type} walks.")
+                        continue
 
-                ward_tp = Treepolys.get("ward")
-                loaded_wards = set()
-                if ward_tp is not None and not ward_tp.empty:
-                    mine = ward_tp[ward_tp["_parent_path"].astype(str).str.rstrip("/") == constituency_path]
-                    loaded_wards = {normalname(str(n)) for n in mine["NAME"]}
+                    tp = Treepolys.get(lev_type)
+                    loaded = set()
+                    if tp is not None and not tp.empty:
+                        mine = tp[tp["_parent_path"].astype(str).str.rstrip("/") == constituency_path]
+                        loaded = {normalname(str(n)) for n in mine["NAME"]}
 
-                missing = expected_wards - loaded_wards
-                if not expected_wards or missing:
-                    logging.warning(
-                        f"Ward boundaries incomplete for '{constituency_name}': "
-                        f"{len(expected_wards) - len(missing)}/{len(expected_wards)} loaded; "
-                        f"missing {sorted(missing)}. Skipping walk geometries."
+                    missing = expected - loaded
+                    if missing:
+                        logging.warning(
+                            f"{lev_type.capitalize()} boundaries incomplete for '{constituency_name}': "
+                            f"{len(expected) - len(missing)}/{len(expected)} loaded; "
+                            f"missing {sorted(missing)}. Skipping {lev_type} walk geometries."
+                        )
+                        continue
+
+                    path = ensure_walk_geometries(
+                        resolved_levels, constituency_path, constituency_name, lev_type
                     )
-                    continue
+                    if not path:
+                        logging.warning(
+                            f"⚠️ {lev_type.capitalize()} walk geometries could not be ensured for "
+                            f"constituency '{constituency_name}' at path '{constituency_path}'."
+                        )
+                        continue
+                    walk_files[lev_type] = path
 
-                walk_file_path = ensure_walk_geometries(resolved_levels, constituency_path, constituency_name)
-                # 🛡️ Fail safely if walk geometry generation was skipped or returned None
-                if not walk_file_path:
+                # Fail safely only if neither level produced a walk file
+                if not walk_files:
                     logging.warning(
-                        f"⚠️ Walk geometries could not be ensured for constituency '{constituency_name}' "
+                        f"⚠️ No walk geometries available for constituency '{constituency_name}' "
                         f"at path '{constituency_path}'. Skipping walk layer initialization."
                     )
                     continue
@@ -1892,17 +2037,24 @@ def ensure_treepolys_with_index(
                 continue
 
             select_name = None
-            if effective_sourcepath and level < len(steps) and (level <= 3 or level < target_depth):
+            if effective_sourcepath and level < len(steps) and (level <= 3 or level <= target_depth):
                 select_name = steps[level]
                 logging.debug(f"[SELECT] Target selection name for level {level} ('{layer_type}'): {select_name}")
 
-
-            # --------------------------------------------------------
+                # --------------------------------------------------------
             # Parent resolution
             # --------------------------------------------------------
-
+            layer_key_lower = layer_type.lower()
             parent_layer_key = layer.get("parent_layer")
+            if parent_layer_key:
+                parent_layer_key = parent_layer_key.lower()
+
+            if parent_layer_key == "ward" and "DIVS" in [s.upper() for s in typed_steps]:
+                parent_layer_key = "division"
+
+
             fan_out_to_all_parents = layer.get("fan_out_to_all_parents", False)
+
             logging.debug(
                 f"[PARENT] Layer '{layer_type}' has parent_layer_key='{parent_layer_key}' | "
                 f"fan_out_to_all_parents={fan_out_to_all_parents}"
@@ -1972,66 +2124,9 @@ def ensure_treepolys_with_index(
                     f"Resolved Path: '{resolved_p_path}' | Geometry Bounds: {p_bounds}"
                 )
 
-                # --------------------------------------------------------
-                # 🚀 HARDENED EARLY CACHE CHECK (BYPASS RAW LOAD IF ALREADY INDEXED)
-                # --------------------------------------------------------
-                cache_hit = False
-                if resolved_p_path in Geo_index and Geo_index[resolved_p_path].get("children"):
-                    children_paths = Geo_index[resolved_p_path]["children"]
-                    if children_paths and (not select_name or any(select_name.upper() in cp.upper() for cp in children_paths)):
-                        existing_treepoly = get_treepoly(layer_type)
-
-                        if existing_treepoly is not None and not existing_treepoly.empty:
-                            if "_parent_path" in existing_treepoly.columns:
-                                matched_cached_rows = existing_treepoly[
-                                    existing_treepoly["_parent_path"] == resolved_p_path
-                                ]
-                            else:
-                                logging.debug(f"[CACHE WARNING] '_parent_path' missing in cache for '{layer_type}'; using fallback matching.")
-                                matched_cached_rows = existing_treepoly
-
-                            if not matched_cached_rows.empty:
-                                existing_fids = {r["FID"] for r in active_layer_rows[layer_type] if r is not None and "FID" in r}
-                                added_count = 0
-                                group = TYPE_SEGMENT.get(layer_type.lower())   # WARDS / DIVS / None
-                                for _, cached_row in matched_cached_rows.iterrows():
-                                    row_copy = cached_row.copy()
-
-                                    # (keep your existing comment here)
-                                    row_norm_name = normalname(str(cached_row.get("NAME", "")))
-                                    own_full_path = next(
-                                        (cp for cp in children_paths
-                                         if normalname(cp.split("/")[-1]) == row_norm_name
-                                         and (not group or not is_typed_parent(resolved_p_path)
-                                              or cp.split("/")[-2] == group)),
-                                        None,
-                                    )
-                                    row_copy["_parent_path"] = own_full_path or resolved_p_path
-
-                                    row_fid = row_copy.get("FID")
-                                    if row_fid not in existing_fids and pd.notna(row_fid):
-                                        active_layer_rows[layer_type].append(row_copy)
-                                        existing_fids.add(row_fid)
-                                        added_count += 1
-
-                                if added_count > 0:
-                                    logging.info(f"⚡ [FAST PATH HIT] Loaded {added_count} cached rows for layer '{layer_type}' under '{resolved_p_path}'. Skipping raw load.")
-                                    cache_hit = True
-
-                                if cache_hit:
-                                    # 🎯 FIX: Build tree_gdf from the cached rows and append to all_results
-                                    # so the rest of the pipeline actually receives the data!
-                                    tree_gdf = matched_cached_rows.copy()
-                                    tree_gdf["_parent_path"] = resolved_p_path
-                                    all_results.append(tree_gdf)
-
-                                    continue  # Skip standard load_layer entirely for this context!
 
 
-                if cache_hit:
-                    continue  # Skip standard load_layer entirely for this context!
-
-                logging.debug(f"[RAW LOAD TRIGGER] Cache missed or unavailable for '{resolved_p_path}'. Calling load_layer for '{p_name}'...")
+                logging.debug(f"[RAW LOAD TRIGGER] No Cache used for '{resolved_p_path}'. Calling load_layer for '{p_name}'...")
 
                 try:
                     selected_child_name, tree_gdf, raw_gdf = load_layer(
@@ -2070,10 +2165,15 @@ def ensure_treepolys_with_index(
                     for idx, row in tree_gdf.iterrows():
                         fid = row.get("FID")
                         name = row.get("NAME")
-                        bounds = row.geometry.bounds if row.geometry else "NO_GEOM"
+                        has_geom = row.geometry is not None and not row.geometry.is_empty
+                        bounds = row.geometry.bounds if has_geom else "NO_GEOM"
                         print(f"   - Row FID: {fid} | Name: {name} | Bounds: {bounds}")
                     print("============================================================\n")
 
+                if layer_type == "house":
+                    tree_gdf["NAME"] = [
+                        _derive_house_name(row, idx) for idx, row in tree_gdf.iterrows()
+                    ]
                 if level <= target_depth and anchor_points and select_name is None and not layer.get("include_all_results", False):
                     pre_count = len(tree_gdf)
                     tree_gdf = _spatial_filter(tree_gdf, anchor_points)
@@ -2108,22 +2208,6 @@ def ensure_treepolys_with_index(
                     f"Kept the {'highest-overlap' if sort_col else 'first-seen'} parent as canonical owner."
                 )
 
-            # --- OPTIMIZATION CHECK ---
-            all_children_cached = True
-            for idx, row in tree_gdf.iterrows():
-                child_name = _derive_child_name(row.get("NAME"), idx)
-                parent_path = row.get("_parent_path", ROOT)
-                test_path = make_child_path(parent_path, layer_type, child_name)
-
-                if test_path not in Geo_index or not Geo_index[test_path].get("children"):
-                    all_children_cached = False
-                    break
-
-
-            if all_children_cached and not get_treepoly(layer_type).empty:
-                logger.debug(f"[CACHE HIT] Node '{test_path}' and its children are already fully cached in Geo_index. Skipping upsert and export.")
-                continue
-
 
             existing = get_treepoly(layer_type)
             upserted_gdf = upsert_geodf(existing, tree_gdf, key="FID")
@@ -2141,13 +2225,18 @@ def ensure_treepolys_with_index(
 
                 os.makedirs(os.path.dirname(os.path.abspath(destination)), exist_ok=True)
 
-                # 🎯 FIX: Do NOT remove the file if we want to retain other wards/features!
-                # Upserting onto the full cumulative GeoDataFrame (upserted_gdf) and writing
-                # directly handles full feature persistence across layer queries.
                 upserted_gdf = upserted_gdf.reset_index(drop=True)
                 upserted_gdf = normalize_column_case(upserted_gdf, ["FID", "NAME", "TYPEKEY"])
 
+                # Heal a corrupt output: a real GeoPackage starts with "SQLite format 3"
+                if os.path.exists(destination):
+                    with open(destination, "rb") as f:
+                        if not f.read(16).startswith(b"SQLite format 3"):
+                            logger.warning(f"[EXPORT] '{destination}' is not a valid GeoPackage; deleting it.")
+                            os.remove(destination)
+
                 upserted_gdf.to_file(destination, driver="GPKG")
+
                 logger.info(f"Level {level} [{layer_type}] exported ({len(upserted_gdf)} total cumulative features) -> {destination}")
 
 
@@ -2157,18 +2246,28 @@ def ensure_treepolys_with_index(
             existing_fids = {r["FID"] for r in active_layer_rows[layer_type] if r is not None and "FID" in r}
 
             for idx, row in tree_gdf.iterrows():
-                child_name = _derive_child_name(row.get("NAME"), idx)
+                if layer_type == "house":
+                    child_name = _derive_house_name(row, idx)
+                else:
+                    child_name = _derive_child_name(row.get("NAME"), idx)
                 parent_path = row.get("_parent_path", ROOT)
 
                 # 🚀 Clean and concise call—pathify handles TYPE_GROUPS internally now!
                 parent_parts = [p for p in parent_path.split("/") if p]
                 child_parts = parent_parts + [child_name]
+                lt = layer_type.lower()
+                seg = TYPE_SEGMENT.get(lt)
+                parent_lvl = str(Geo_index.get(parent_path, {}).get("level", "")).lower()
 
-                leaf_type_arg = layer_type.lower() if layer_type.lower() in ("ward", "division") else None
+                norm_child_name = normalname(child_name) if child_name else child_name
+                norm_parent_path = parent_path  # ensure parent_path was built with normalized segments too
 
-                this_path = ROOT if (level == 0 and child_name == ROOT) else pathify(child_parts, leaf_type=leaf_type_arg)
-                if not this_path:
-                    this_path = make_child_path(parent_path, layer_type, child_name) # Fallback
+                if level == 0 and child_name == ROOT:
+                    this_path = ROOT
+                elif seg and (level == 4 or parent_lvl in TYPED_PARENT_LEVELS):
+                    this_path = f"{norm_parent_path}/{seg}/{norm_child_name}"
+                else:
+                    this_path = f"{norm_parent_path}/{norm_child_name}"
 
                 roid_coords = None
                 if getattr(row, "geometry", None) is not None:
@@ -2199,7 +2298,7 @@ def ensure_treepolys_with_index(
                         siblings.append(this_path)
 
                 if row_fid is not None:
-                    fid_to_path[(level, row_fid)] = this_path
+                    fid_to_path[(layer_type, row_fid)] = this_path
 
                 row_copy = row.copy()
                 row_copy["_parent_path"] = this_path
@@ -2207,8 +2306,15 @@ def ensure_treepolys_with_index(
                     active_layer_rows[layer_type].append(row_copy)
                     existing_fids.add(row_copy["FID"])
 
-                deepest_path_registered = this_path
+                norm_target = normalname(select_name) if select_name else None
+                matched_this_row = (
+                    norm_target is not None
+                    and row.get("NAME") is not None
+                    and normalname(str(row.get("NAME"))) == norm_target
+                )
 
+                if matched_this_row or select_name is None:
+                    deepest_path_registered = this_path
             # After registering all sibling rows for this layer_type, note
             # which one (if any) matches this level's select_name -- that's
             # the only one subsequent levels should descend through.
@@ -2232,7 +2338,7 @@ def ensure_treepolys_with_index(
         normalized_step = normalname(step)
 
         # Group header: extend the path, never count it as a resolved node
-        if normalized_step.upper() in TYPE_GROUPS:
+        if normalized_step.upper() in GROUP_SEGMENTS or normalized_step.upper() in IGNORABLE_SEGMENTS:
             header = normalized_step.upper()
             current_path = f"{current_path}/{header}" if current_path else header
             after_header = True
@@ -2242,8 +2348,19 @@ def ensure_treepolys_with_index(
 
         # Untyped input (e.g. the dynamic_steps fallback): try the typed forms under a typed parent
         if candidate not in Geo_index and not after_header and current_path and is_typed_parent(current_path):
-            hits = [f"{current_path}/{g}/{normalized_step}" for g in ("WARDS", "DIVS")
-                    if f"{current_path}/{g}/{normalized_step}" in Geo_index]
+            parent_lvl = str(Geo_index.get(current_path, {}).get("level", "")).lower()
+            if parent_lvl == "constituency":
+                group_candidates = [TYPE_SEGMENT["ward"], TYPE_SEGMENT["division"]]
+            elif parent_lvl in TYPED_PARENT_LEVELS:
+                group_candidates = [TYPE_SEGMENT["street"], TYPE_SEGMENT["walk"], TYPE_SEGMENT["house"]]
+            else:
+                group_candidates = list(TYPE_SEGMENT.values())
+
+            hits = [
+                f"{current_path}/{g}/{normalized_step}"
+                for g in group_candidates
+                if f"{current_path}/{g}/{normalized_step}" in Geo_index
+            ]
             if len(hits) > 1:
                 logging.warning(f"[TYPED] '{normalized_step}' exists as ward and division under "
                                 f"'{current_path}'; pass a typed path. Using {hits[0]}")
@@ -2263,7 +2380,7 @@ def ensure_treepolys_with_index(
     match_full_filepath = f"{final_path}/{leaf_name}-MAP.html"
 
     requested_path = current_path
-    if final_path != requested_path and requested_path.split("/")[-1].upper() not in TYPE_GROUPS:
+    if final_path != requested_path and requested_path.split("/")[-1].upper() not in IGNORABLE_SEGMENTS:
         logging.warning(f"[PARTIAL RESOLVE] wanted '{requested_path}' but resolved '{final_path}'")
 
     logging.info(f"[DONE] Final Resolved Target Path: '{final_path}' | Map File Path: '{match_full_filepath}'")
@@ -2536,8 +2653,7 @@ def build_street_list_html(reg_id, streets_df, street_stats, task_tags, uiScope=
             <h6 class="offcanvas-title fw-bold text-info m-0 d-flex align-items-center fs-5">
                 <i class="bi bi-geo-alt-fill me-2"></i> Region: {reg_id} ({uiScope.upper()})
             </h6>
-            # No inline onclick handlers, no escaping headaches!
-            <button type="button" class="btn-close btn-close-white"
+                <button type="button" class="btn-close btn-close-white"
                     data-bs-dismiss="offcanvas"
                     aria-label="Close"
                     style="transform: scale(1.2);"></button>
@@ -2583,17 +2699,26 @@ def build_street_list_html(reg_id, streets_df, street_stats, task_tags, uiScope=
             is_active = str(tags.get(code, 'n')).lower() == 'y'
             status_class = "tag-active" if is_active else "tag-inactive"
             display_char = "y" if is_active else "n"
-
             tag_cells += f'''
                 <td class="text-center px-1">
                     <span class="tag-toggle {status_class}" data-code="{code}" data-value="{display_char}" role="button" tabindex="0"
-                          onclick="var p = window.parent || window; if(typeof p.handleTagClick === 'function') {{ p.handleTagClick(this, '{uiScope}'); }} if(typeof p.plotTaskProgress === 'function') {{ p.plotTaskProgress('{reg_id}', '{code}', '{uiScope}'); }} else if(typeof window.plotTaskProgress === 'function') {{ window.plotTaskProgress('{reg_id}', '{code}', '{uiScope}'); }}">
+                          onclick="event.stopPropagation(); var fn = (window.parent && window.parent.handleTagClick) || window.handleTagClick; if (typeof fn === 'function') fn(this);">
                         {display_char}
                     </span>
                 </td>'''
 
         unit_options = "".join([f'<option value="{u}" data-max="{unit_counts.get(u, 1)}">{u}</option>' for u in unit_list])
-        unit_dropdown = f'<select class="unit-selector form-select form-select-sm bg-secondary text-white border-0" onchange="var p = window.parent || window; p.handleUnitChangeVIUpdate(this); p.updateMaxVote(this); p.loadHouseData(this); p.updateTagToggles(this); p.refreshRowVoteBadge(this.closest(\'.canvass-row\'));" style="max-width: 95px;">{unit_options}</select>'
+        unit_dropdown = (
+            '<select class="unit-selector form-select form-select-sm bg-secondary text-white border-0" '
+            'onchange="var p = window.parent || window; '
+            'var call = function(fnName, arg) { var fn = p[fnName] || window[fnName]; if (typeof fn === \'function\') fn(arg); }; '
+            "call('handleUnitChangeVIUpdate', this); "
+            "call('updateMaxVote', this); "
+            "call('loadHouseData', this); "
+            "call('updateTagToggles', this); "
+            "call('refreshRowVoteBadge', this.closest('.canvass-row'));\" "
+            f'style="max-width: 95px;">{unit_options}</select>'
+        )
 
         max_votes = unit_counts.get(first_unit, 1) if first_unit else 1
 
@@ -2618,12 +2743,12 @@ def build_street_list_html(reg_id, streets_df, street_stats, task_tags, uiScope=
                 selected_attr = ' selected="selected"' if str(key).upper() == str(default_vi_code).upper() else ""
                 vi_options_html += f'<option value="{key}"{selected_attr}>{val}</option>'
 
-        vi_select = f'<select class="vi-selector form-select form-select-sm bg-secondary text-white border-0" data-default="{default_vi_code}" onchange="var p = window.parent || window; p.updateVI(this); p.refreshRowVoteBadge(this.closest(\'.canvass-row\'));">{vi_options_html}</select>'
+        vi_select = f'<select class="vi-selector form-select form-select-sm bg-secondary text-white border-0" data-default="{default_vi_code}" onchange="window.updateVI(this); window.refreshRowVoteBadge(this.closest(\'.canvass-row\'));">{vi_options_html}</select>'
 
         db_vote_value = first_unit_votes.get(default_vi_code) if first_unit_votes else None
         initial_votes, initial_count_attr, visual_button_text = (int(db_vote_value), str(db_vote_value), f"{db_vote_value}/{max_votes}") if db_vote_value is not None and str(db_vote_value).strip() != "" else (0, "", f"0/{max_votes}")
 
-        vote_button = f'<button class="vote-btn btn btn-sm btn-info text-dark fw-bold w-100" onclick="var p = window.parent || window; p.incrementVoteCount(this)" data-count="{initial_votes}" data-initial-count="{initial_count_attr}" data-max="{max_votes}">{visual_button_text}</button>'
+        vote_button = f'<button class="vote-btn btn btn-sm btn-info text-dark fw-bold w-100" onclick="window.incrementVoteCount(this)" data-count="{initial_votes}" data-initial-count="{initial_count_attr}" data-max="{max_votes}">{visual_button_text}</button>'
         json_active_votes_db = json.dumps(unit_active_votes).replace('"', '&quot;')
 
         html += f'''
@@ -3351,8 +3476,8 @@ class ExtendedFeatureGroup(FeatureGroup):
                 up_link = f'<a href="#" onclick="{upmessage}">⬆ Up</a>'
 
                 if not static:
-                    showmessageST = f"moveDown('/walkdownST/{child.mapfile}','{child.value}')"
-                    street_link = f'<a href="#" onclick="{showmessageST}">Street view</a>'
+                    showmessageST = f"moveDown('/downbut/{child.mapfile}','{child.value}')"
+                    street_link = f'<a href="#" onclick="{showmessageST}">Houses</a>'
                     nav_html = f"""
                     <div style="margin-bottom:8px; padding-left:22px; line-height:1.6;">
                     {street_link}<br>
@@ -3601,6 +3726,7 @@ class ExtendedFeatureGroup(FeatureGroup):
                 counters[c.type] = counters.get(c.type, 0) + 1
                 num = str(counters[c.type])
                 tag = str(c.value)
+                numtag = str(c.tagno) + " " + str(c.value)
 
                 # Position marker using centroid coordinate
                 here = [float(f"{c.latlongroid[0]:.6f}"), float(f"{c.latlongroid[1]:.6f}")]
@@ -3609,18 +3735,39 @@ class ExtendedFeatureGroup(FeatureGroup):
                 fcol_node = layer_style.get("fillColor", "#3B82F6")
 
                 marker_link = mapfile if not static else ""
-                htmlhalo = f"""
-                <a href="{marker_link}" data-name="{tag}">
+                # Walk layer: no numbered badge, just the label
+                num_badge = (
+                    ""
+                    if layer_type == 'walk'
+                    else f'<span style="background: {fcol_node}; padding: 1px 2px; border-radius: 5px; border: 2px solid black;">{num}</span>'
+                )
+                display_num = (
+                    ""
+                    if layer_type == 'walk'
+                    else f'<span style="background: {fcol_node}; padding: 1px 2px; border-radius: 5px; border: 2px solid black;">{num}</span>'
+                )
+
+                htmlhalo = f'''
+                <a href="{mapfile}" data-name="{tag}">
                   <div style="color: {tcol_node}; font-size: 8pt; font-weight: bold; text-align: center; padding: 2px; white-space: nowrap; text-shadow: -1px -1px 0 #fff, 1px -1px 0 #fff, -1px 1px 0 #fff, 1px 1px 0 #fff, 0px 0px 3px #fff;">
-                    <span style="background: {fcol_node}; color: #ffffff; padding: 1px 4px; border-radius: 4px; border: 1.5px solid black;">{num}</span>
-                    {tag}
+                    {num_badge}
+                    {numtag}
                   </div>
                 </a>
-                """.strip()
+                '''
 
+                htmlhalostatic = f'''
+                <a href="" data-name="{tag}">
+                  <div style="color: {tcol_node}; font-size: 8pt; font-weight: bold; text-align: center; padding: 2px; white-space: nowrap; text-shadow: -1px -1px 0 #fff, 1px -1px 0 #fff, -1px 1px 0 #fff, 1px 1px 0 #fff, 0px 0px 3px #fff;">
+                    {num_badge}
+                    {numtag}
+                  </div>
+                </a>
+                '''
                 html_popup_content = str(limbX.at[target_idx, "UPDOWN"])
                 click_popup = folium.Popup(html_popup_content, max_width=300)
 
+                # Render LineString GeoJSON
                 # Render LineString GeoJSON
                 folium.GeoJson(
                     limbX,
@@ -3640,7 +3787,9 @@ class ExtendedFeatureGroup(FeatureGroup):
                     popup=click_popup,
                 ).add_to(self)
 
-                self.add_child(folium.Marker(location=here, icon=folium.DivIcon(html=htmlhalo)))
+                if layer_type != "street" and getattr(c, "type", None) != "street":
+                    self.add_child(folium.Marker(location=here, icon=folium.DivIcon(html=htmlhalo)))
+
             else:
                 print(f"❌ WARNING: limbX contains 0 matching linestring rows for c.fid '{c.fid}'")
 
@@ -3765,7 +3914,13 @@ class ExtendedFeatureGroup(FeatureGroup):
             # 🚗 STEP 3: Match & Retrieve individual street geometries
             # -------------------------------------------------
             for child in sub_nodes:
-                elector_path = pathify(stepify_typed(child.mapfile), child.type)
+                raw_parts = [p.strip().upper() for p in (child.mapfile or "").split("/") if p.strip()]
+                inferred_l4 = (
+                    "division" if "DIVS" in raw_parts
+                    else "ward" if "WARDS" in raw_parts
+                    else None
+                )
+                elector_path = pathify(stepify_typed(child.mapfile), leaf_type=child.type, L4branch=inferred_l4)
 
                 raw_street_name = str(child.value).strip() if child.type == 'street' else str(child.parent.value).strip() if child.parent else str(child.value).strip()
 
@@ -4238,8 +4393,8 @@ class ExtendedFeatureGroup(FeatureGroup):
                         up_link = f'<a href="#" onclick="{upmessage}">⬆ Up</a>'
 
                         if not static:
-                            showmessageST = f"moveDown('/walkdownST/{c.mapfile}','{c_val}')"
-                            street_link = f'<a href="#" onclick="{showmessageST}">Street view</a>'
+                            showmessageST = f"moveDown('/downbut/{c.mapfile}','{c_val}')"
+                            street_link = f'<a href="#" onclick="{showmessageST}">Houses</a>'
                             nav_html = f"""
                             <div style="margin-bottom:8px; padding-left:22px; line-height:1.6;">
                             {street_link}<br>
@@ -4296,42 +4451,50 @@ class ExtendedFeatureGroup(FeatureGroup):
                     # ------------------------------------------------------------------
                     # MARKER / LABEL HOOKS
                     # ------------------------------------------------------------------
+
+
                     party_val = getattr(c, 'party', '')
                     party = f"({party_val})" if party_val else "X"
                     counters[c.type] = counters.get(c.type, 0) + 1
                     num = str(counters[c.type])
                     tag = str(c.value)
+
+                    # Suppress the sequential counter for walks
+                    display_num = "" if layer_type == 'walk' else num
                     numtag = str(c.value) + party
+
+
                     here = [float(f"{c.latlongroid[0]:.6f}"), float(f"{c.latlongroid[1]:.6f}")]
 
                     tcol_node = layer_style.get("fontColor", "#EF4444")
                     fcol_node = layer_style.get("fillColor", "#EF4444")
 
                     # Walks take their polling district's colour (polygon, border and badge)
+                    # Walks take their polling district's colour (polygon fill and badge)
                     poly_fill = fcol_node
-                    poly_border = layer_style.get("color", "#991B1B")
+                    poly_border = layer_style.get("color", "#991B1B")  # Default border for non-walk layers
+
                     if layer_type == 'walk':
+                        poly_border = "#FFFFFF"                        # 👈 Force walk boundary lines to be white
                         pd_col = pd_colours.get(pd_from_walk(c_val))
                         if pd_col:
                             poly_fill = pd_col
-                            poly_border = pd_col
-                            fcol_node = pd_col   # badge matches too
-
+                            fcol_node = pd_col                         # Badge matches fill too
                     if c.type == 'division' and isinstance(getattr(c, 'candidates', None), dict):
                         c1 = c.candidates.get('Candidate_1', '')
                         c2 = c.candidates.get('Candidate_2', '')
                         sub_label = f"[{c1},{c2}]"
                     elif layer_type == 'walk':
-                        sub_label = f"Houses: {getattr(c, 'house_count', 'N/A')}"
+                        sub_label = f"({house_count})"
                     else:
                         sub_label = ""
 
                     htmlhalo = f'''
                     <a href="{mapfile}" data-name="{tag}">
                       <div style="color: {tcol_node}; font-size: 8pt; font-weight: bold; text-align: center; padding: 2px; white-space: nowrap; text-shadow: -1px -1px 0 #fff, 1px -1px 0 #fff, -1px 1px 0 #fff, 1px 1px 0 #fff, 0px 0px 3px #fff;">
-                        <span style="background: {fcol_node}; padding: 1px 2px; border-radius: 5px; border: 2px solid black;">{num}</span>
-                        {numtag}<br>
-                        <span style="font-size: 6pt; font-weight: normal;">{sub_label}</span>
+                        <span style="background: {fcol_node}; padding: 1px 2px; border-radius: 5px; border: 2px solid black;">{display_num}</span>
+                        {numtag}
+                        <span style="font-size: 8pt; font-weight: normal;">{sub_label}</span>
                       </div>
                     </a>
                     '''
@@ -4339,9 +4502,9 @@ class ExtendedFeatureGroup(FeatureGroup):
                     htmlhalostatic = f'''
                     <a href="" data-name="{tag}">
                       <div style="color: {tcol_node}; font-size: 8pt; font-weight: bold; text-align: center; padding: 2px; white-space: nowrap; text-shadow: -1px -1px 0 #fff, 1px -1px 0 #fff, -1px 1px 0 #fff, 1px 1px 0 #fff, 0px 0px 3px #fff;">
-                        <span style="background: {fcol_node}; padding: 1px 2px; border-radius: 5px; border: 2px solid black;">{num}</span>
-                        {numtag}<br>
-                        <span style="font-size: 6pt; font-weight: normal;">{sub_label}</span>
+                        <span style="background: {fcol_node}; padding: 1px 2px; border-radius: 5px; border: 2px solid black;">{display_num}</span>
+                        {numtag}
+                        <span style="font-size: 8pt; font-weight: normal;">{sub_label}</span>
                       </div>
                     </a>
                     '''
@@ -4427,10 +4590,8 @@ class ExtendedFeatureGroup(FeatureGroup):
                         print(f"DEBUG ERROR: Failed adding canvas feature for {c_val} -> {e}")
 
                     # 2. SEPARATE PERMANENT CENTROID BADGE MARKER
-                    if not static:
+                    if layer_type != 'walk':
                         self.add_child(folium.Marker(location=here, icon=folium.DivIcon(html=htmlhalo)))
-                    else:
-                        self.add_child(folium.Marker(location=here, icon=folium.DivIcon(html=htmlhalostatic)))
 
                 else:
                     print(f"❌ WARNING: limbX contains 0 matching polygon rows for FID {c.fid}")
@@ -4574,7 +4735,7 @@ class ExtendedFeatureGroup(FeatureGroup):
             </a>
             '''
 
-            if not static:
+            if layer_type != 'walk':
                 self.add_child(folium.Marker(
                      location=here,
                      icon=folium.DivIcon(
@@ -4582,18 +4743,11 @@ class ExtendedFeatureGroup(FeatureGroup):
                            )
                            )
                            )
-            else:
-                self.add_child(folium.Marker(
-                     location=here,
-                     icon=folium.DivIcon(
-                            html=htmlhalostatic,
-                           )
-                           )
-                           )
 
         print("________Layer map points", herenode.value, herenode.level, len(self._children))
 
         return self._children
+
 
 
     def add_houses(self, rlevels, herenode, static, intention_type):
@@ -4610,65 +4764,71 @@ class ExtendedFeatureGroup(FeatureGroup):
         raw_opts = getattr(self, "options", {}) or {}
         layer_style = raw_opts.get("style", raw_opts) if "style" in raw_opts else raw_opts
 
-        childlist = herenode.childrenoftype(intention_type)
+        children = herenode.childrenoftype(intention_type)
         nodeshtml = build_nodemap_list_html(herenode)
 
-        details = [c.value for c in childlist]
+        details = [c.value for c in children]
         self.areashtml[herenode.value] = {
             "code": herenode.value,
             "details": details,
-            "tooltip_html": nodeshtml
+            "tooltip_html": nodeshtml,
         }
-        num = len(childlist)
+        num = len(children)
         print(f"___creating {num} add_houses of type {intention_type} for {herenode.value} at level {herenode.level}")
 
-        children = herenode.childrenoftype(intention_type)
-
         # ------------------------------------------------------------------
-        # 🎯 STRATEGY B: Fetch dual Treepolys['street'] & Snap via KDTree
+        # 🎯 Fetch house/UPRN layer & Snap via KDTree (metres in EPSG:27700)
         # ------------------------------------------------------------------
-        # 1. Fetch street layer directly from imported state
-        street_data = Treepolys.get("street")
+        house_layer = Treepolys.get(intention_type) or Treepolys.get("house") or Treepolys.get("street")
+        latlon_by_uprn = {}
 
-        # 2. Unpack pre-compiled spatial components from dual dictionary structure
-        if isinstance(street_data, dict):
-            kdtree = street_data.get("index")
-            coords = street_data.get("coords")
-            uprn_ids = street_data.get("ids")
+        if isinstance(house_layer, dict):
+            kdtree = house_layer.get("index")
+            coords = house_layer.get("coords")
+            uprn_ids = house_layer.get("ids")
+            latlon_by_uprn = house_layer.get("latlon_by_uprn", {})
         else:
-            # Fallback if Treepolys['street'] was loaded solely as a raw GeoDataFrame
-            kdtree, coords, uprn_ids = None, None, None
+            kdtree, coords, uprn_ids, latlon_by_uprn = _build_uprn_kdtree_from_gdf(house_layer)
 
-        # 3. Read dynamic snapping threshold from layer_style or default to 25m
-        buffer_meters = layer_style.get("bufferMeters", 25.0)
+        buffer_meters = float(layer_style.get("bufferMeters", 25.0))
 
-        # 4. Execute KDTree spatial query against house children
         snapped_positions = snap_houses_to_uprns(
             children=children,
             kdtree=kdtree,
             coords=coords,
             uprn_ids=uprn_ids,
-            max_distance_meters=buffer_meters
+            max_distance_meters=buffer_meters,
         )
 
         for i, c in enumerate(children):
-            # Retrieve snapped coordinate or fallback to child centroid
-            here = snapped_positions.get(c.value, [float(c.latlongroid[0]), float(c.latlongroid[1])])
+            fallback_latlon = (
+                [float(c.latlongroid[0]), float(c.latlongroid[1])]
+                if getattr(c, "latlongroid", None) and len(c.latlongroid) >= 2
+                else [51.45, -2.60]
+            )
 
-            print('_______MAP Markers')
+            snapped_val = snapped_positions.get(c.value)
+            if isinstance(snapped_val, (list, tuple)) and len(snapped_val) == 2:
+                here = [float(snapped_val[0]), float(snapped_val[1])]
+            elif snapped_val in latlon_by_uprn:
+                here = latlon_by_uprn[snapped_val]
+            else:
+                here = fallback_latlon
+
+            print("_______MAP Markers")
 
             numtag = str(c.tagno) + " " + str(c.value)
             num_str = str(c.tagno)
             tag = str(c.value)
             pathref = c.mapfile
-            mapfile = '/transfer/' + pathref
+            mapfile = "/transfer/" + pathref
 
             print("______Display childrenx:", c.value, c.level, intention_type, c.latlongroid, "-> Snapped:", here)
 
             # 🎯 layer_style styling
-            bcol = layer_style.get("color", "#991B1B")       # boundary
-            tcol = layer_style.get("fontColor", "#EF4444")   # font colour
-            fcol = layer_style.get("fillColor", "#EF4444")   # area colour
+            bcol = layer_style.get("color", "#991B1B")        # boundary
+            tcol = layer_style.get("fontColor", "#EF4444")    # font colour
+            fcol = layer_style.get("fillColor", "#EF4444")    # area colour
 
             tcol_node = tcol
             fcol_node = fcol
@@ -4717,7 +4877,6 @@ class ExtendedFeatureGroup(FeatureGroup):
         print("________Layer map points", herenode.value, herenode.level, len(self._children))
 
         return self._children
-
 
 
 # -----------------------------

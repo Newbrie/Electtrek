@@ -280,7 +280,8 @@ class CurrentElection(dict):
             "ward": 4,
             "division": 4,
             "walk": 5,
-            "street": 6,
+            "street": 5,
+            "house": 6,
             "elector": 7,
         }
 
@@ -290,9 +291,9 @@ class CurrentElection(dict):
             2: "county",
             3: "constituency",
             4: "ward/division",
-            5: "walk",
-            6: "street",
-            7: "elector",
+            5: "street/walk",
+            6: "house",
+            7: "elector"
         }
         if not hasattr(self, "_resolved_levels"):
             resolved: dict[int, str] = {}
